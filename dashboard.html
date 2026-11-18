@@ -3360,12 +3360,29 @@ DST: 22. 지티테크`;
             }
         }
 
-        function renderSapDiffTable() {
-            if (!sapDiffCurrentResult) return;
-            const { sourceList, filtered } = getActiveSapDiffFilteredList();
+        // 변동 내역이 수만 건일 때 한 번에 DOM을 만들면 브라우저가 멈추므로 300건씩 나눠 표시
+        const SAP_DIFF_PAGE_SIZE = 300;
+        let sapDiffRenderLimit = SAP_DIFF_PAGE_SIZE;
+        let sapDiffRenderKey = '';
 
-            const uniquePartsCount = new Set(filtered.map(c => c.component).filter(Boolean)).size;
-            document.getElementById('diff-count-label').textContent = `${filtered.length.toLocaleString()}건 (고유 ${uniquePartsCount}품번) / 전체 ${sourceList.length.toLocaleString()}건`;
+        function showMoreSapDiffRows(all) {
+            sapDiffRenderLimit = all ? Infinity : sapDiffRenderLimit + SAP_DIFF_PAGE_SIZE * 2;
+            renderSapDiffTable(true);
+        }
+
+        function renderSapDiffTable(keepLimit) {
+            if (!sapDiffCurrentResult) return;
+            const { sourceList, filtered: allFiltered } = getActiveSapDiffFilteredList();
+            const renderKey = [currentDiffType, currentDiffPlant, diffGroupMode, (document.getElementById('sap-diff-search')?.value || ''), sapDiffCurrentResult.baseId, sapDiffCurrentResult.targetId, sourceList.length].join('|');
+            if (!keepLimit || renderKey !== sapDiffRenderKey) {
+                if (renderKey !== sapDiffRenderKey) sapDiffRenderLimit = SAP_DIFF_PAGE_SIZE;
+                sapDiffRenderKey = renderKey;
+            }
+            const filtered = allFiltered.length > sapDiffRenderLimit ? allFiltered.slice(0, sapDiffRenderLimit) : allFiltered;
+
+            const uniquePartsCount = new Set(allFiltered.map(c => c.component).filter(Boolean)).size;
+            const shownNote = allFiltered.length > filtered.length ? ` · 화면 표시 ${filtered.length.toLocaleString()}건` : '';
+            document.getElementById('diff-count-label').textContent = `${allFiltered.length.toLocaleString()}건 (고유 ${uniquePartsCount}품번) / 전체 ${sourceList.length.toLocaleString()}건${shownNote}`;
 
             const tbody = document.getElementById('sap-diff-tbody');
             if (filtered.length === 0) {
@@ -3520,6 +3537,14 @@ DST: 22. 지티테크`;
                     </td>
                 </tr>`;
             });
+            if (allFiltered.length > filtered.length) {
+                const remain = allFiltered.length - filtered.length;
+                html += `<tr><td colspan="9" style="text-align: center; padding: 14px; background: var(--surface-hover);">
+                    <span style="font-size: 0.78rem; color: var(--text-secondary); margin-right: 10px;">${filtered.length.toLocaleString()}건 표시 중 · 나머지 ${remain.toLocaleString()}건 (엑셀 다운로드에는 전체 포함)</span>
+                    <button onclick="showMoreSapDiffRows(false)" style="padding: 0.3rem 0.8rem; border-radius: 6px; border: 1px solid var(--border-color); background: var(--surface-color); color: var(--text-primary); font-weight: 600; cursor: pointer; margin-right: 6px;">더 보기 (+${Math.min(remain, SAP_DIFF_PAGE_SIZE * 2).toLocaleString()})</button>
+                    ${remain <= 5000 ? `<button onclick="showMoreSapDiffRows(true)" style="padding: 0.3rem 0.8rem; border-radius: 6px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); font-weight: 600; cursor: pointer;">전체 보기</button>` : ''}
+                </td></tr>`;
+            }
             tbody.innerHTML = html;
         }
 

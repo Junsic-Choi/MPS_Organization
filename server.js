@@ -21,7 +21,7 @@ console.log('--- Server Initializing ---');
 const PORT = 8890;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '60mb' })); // 변동 내역 엑셀 다운로드 시 수만 건 목록 전송
 app.use(express.static(__dirname));
 
 // ==========================================
@@ -1545,7 +1545,8 @@ app.post('/api/sap-diff/compare', (req, res) => {
         const diffResult = calculateComponentDiff(baseRecords, targetRecords);
         const sentHist = loadSentHistory();
 
-        res.json({
+        // 변동이 수만 건이면 응답이 수십 MB가 되므로 gzip 압축 전송
+        const jsonBuf = Buffer.from(JSON.stringify({
             success: true,
             baseId,
             baseTitle,
@@ -1555,7 +1556,9 @@ app.post('/api/sap-diff/compare', (req, res) => {
             changes: annotateSentHistory(diffResult.changes, sentHist),
             groupedChanges: annotateSentHistory(diffResult.groupedChanges, sentHist),
             unregisteredAll: diffResult.unregisteredAll
-        });
+        }), 'utf8');
+        const gzipBuf = (req.headers['accept-encoding'] || '').includes('gzip') ? zlib.gzipSync(jsonBuf) : null;
+        sendCompressedJson(req, res, jsonBuf, gzipBuf);
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
