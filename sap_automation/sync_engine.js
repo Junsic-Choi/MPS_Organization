@@ -850,6 +850,14 @@ async function runSapSync(options = {}) {
         for (const { src, dest } of staged) {
             fs.copyFileSync(src, dest);
         }
+        // 부품 생산 이력 대장에 새 소요 데이터 반영 (시스템 생산 이력X 판정용)
+        try {
+            require("./component_history").ingestComponentFiles(
+                ["sap_component_1840.mhtml", "sap_component_1842.mhtml"].map(f => path.join(WORKSPACE_DIR, f))
+            );
+        } catch (e) {
+            console.warn("[ComponentHistory] update failed:", e.message);
+        }
 
         currentSyncState.results.warnings = warnings;
         currentSyncState.results.elapsedSec = Math.round((Date.now() - t0) / 1000);

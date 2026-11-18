@@ -317,6 +317,9 @@ function forEachMhtmlRow(rawContent, rowCallback) {
     }
 }
 
+// v2: 행 마지막에 생산년월(YYYYMM) 추가 → 연도 경계(27.01 < 26.10 오판) 해소 및 부품 생산 이력 판정에 사용
+const COMPACT_COMP_FORMAT = 'compact_comp_v2';
+
 function parseSapMhtmlServerSide(filePath, type) {
     const rawContent = fs.readFileSync(filePath, 'utf8');
     const isComponent = type.startsWith('component');
@@ -422,6 +425,7 @@ function parseSapMhtmlServerSide(filePath, type) {
             const procType = mapping.procType !== -1 ? (cells[mapping.procType] || '').trim().toUpperCase() : '';
             const specProc = mapping.specProc !== -1 ? (cells[mapping.specProc] || '').trim().toUpperCase() : '';
             const isInhouse = procType ? (procType === 'E' || (plant === '1842' && !isUnitA)) : (!isUnitA);
+            const prodYm = dateDigits.length >= 6 ? Number(dateDigits.substring(0, 6)) : 0;
 
             rows.push([
                 mNum + '월',
@@ -440,7 +444,8 @@ function parseSapMhtmlServerSide(filePath, type) {
                 plant,
                 procType,
                 specProc,
-                isInhouse ? 1 : 0
+                isInhouse ? 1 : 0,
+                prodYm
             ]);
         } else {
             rows.push([
@@ -458,7 +463,7 @@ function parseSapMhtmlServerSide(filePath, type) {
     });
 
     return {
-        format: isComponent ? 'compact_comp_v1' : 'compact_plan_v1',
+        format: isComponent ? COMPACT_COMP_FORMAT : 'compact_plan_v1',
         totalRows: totalRawRows,
         previewHeaders,
         previewSampleRows,
@@ -484,7 +489,8 @@ function getOrBuildSapCache(type) {
     if (fs.existsSync(diskCachePath)) {
         try {
             const diskData = JSON.parse(fs.readFileSync(diskCachePath, 'utf8'));
-            if (diskData && diskData.mtimeMs === stat.mtimeMs && diskData.size === stat.size && Array.isArray(diskData.rows)) {
+            const formatOk = !type.startsWith('component') || diskData.format === COMPACT_COMP_FORMAT;
+            if (diskData && formatOk && diskData.mtimeMs === stat.mtimeMs && diskData.size === stat.size && Array.isArray(diskData.rows)) {
                 const apiPayload = {
                     success: true,
                     exists: true,
@@ -674,7 +680,12 @@ app.post('/api/upload-sap', requireAdmin, upload.single('file'), (req, res) => {
         fs.writeFileSync(savePath, req.file.buffer);
         delete sapParsedMemoryCache[type];
         sapDiffMemoryCache.clear();
-        setTimeout(() => { try { getOrBuildSapCache(type); } catch (e) {} }, 50);
+        setTimeout(() => {
+            try { getOrBuildSapCache(type); } catch (e) {}
+            if (type.startsWith('component')) {
+                try { componentHistory.ensureRegistry(); } catch (e) { console.warn('[ComponentHistory]', e.message); }
+            }
+        }, 50);
         console.log(`[sap-upload] Saved sap_${type}.mhtml to server`);
         res.json({ success: true });
     } catch (err) {
@@ -752,6 +763,23 @@ app.post('/api/heartbeat', (req, res) => {
 
 // SAP ERP 자동 동기화 API (관리자 전용)
 const { runSapSync, getSyncStatus, isNamsanVer } = require('./sap_automation/sync_engine');
+const componentHistory = require('./sap_automation/component_history');
+
+// 부품 생산 이력 대장 (시스템 생산 이력X 판정용): 품번 → 최초 생산년월(YYYYMM)
+let componentHistoryGzip = null;
+app.get('/api/component-history', (req, res) => {
+    try {
+        const firstYm = componentHistory.getFirstYmMap();
+        const info = componentHistory.getRegistryInfo();
+        if (!componentHistoryGzip || componentHistoryGzip.updatedAt !== (info && info.updatedAt)) {
+            const jsonBuf = Buffer.from(JSON.stringify({ success: true, info, firstYm }), 'utf8');
+            componentHistoryGzip = { updatedAt: info && info.updatedAt, jsonBuf, gzipBuf: zlib.gzipSync(jsonBuf) };
+        }
+        sendCompressedJson(req, res, componentHistoryGzip.jsonBuf, componentHistoryGzip.gzipBuf);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 
 app.post('/api/sync-sap', requireAdmin, async (req, res) => {
     try {
@@ -763,6 +791,7 @@ app.post('/api/sync-sap', requireAdmin, async (req, res) => {
         // Run in background so request doesn't timeout
         runSapSync({ startMonth, endMonth }).then(() => {
             sapDiffMemoryCache.clear();
+            try { componentHistory.ensureRegistry(); } catch (e) { console.warn('[ComponentHistory]', e.message); }
             ['1842', '1840', 'component_1842', 'component_1840'].forEach(t => {
                 try { getOrBuildSapCache(t); } catch (e) {}
             });
@@ -2174,6 +2203,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
             ['1842', '1840', 'component_1842', 'component_1840'].forEach(t => {
                 try { getOrBuildSapCache(t); } catch (e) {}
             });
+            componentHistory.ensureRegistry();
         } catch (e) {}
     }, 100);
 });

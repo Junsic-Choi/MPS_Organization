@@ -1632,7 +1632,7 @@
                         <input type="checkbox" id="filter-comp-sq" onchange="runWithLoading(() => { rebuildComponentMaterialDropdown(); renderComponentTable(); }, '초도품(SQ) 소요 조회 중...')" style="width: 16px; height: 16px; cursor: pointer;">
                         초도품(SQ)만 보기
                     </label>
-                    <label style="display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; font-weight: 600; cursor: pointer; color: var(--text-primary);">
+                    <label id="comp-no-history-label" title="해당 생산월 이전에 SAP 소요 기록이 없는 부품만 표시합니다. (부품 생산 이력 대장 기준, SAP 동기화마다 누적)" style="display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; font-weight: 600; cursor: pointer; color: var(--text-primary);">
                         <input type="checkbox" id="filter-comp-no-history" onchange="runWithLoading(() => { rebuildComponentMaterialDropdown(); renderComponentTable(); }, '이력 확인 및 조회 중...')" style="width: 16px; height: 16px; cursor: pointer;">
                         시스템 생산 이력X만 보기
                     </label>
@@ -6753,7 +6753,7 @@ DST: 22. 지티테크`;
 
         function unpackCompactSapRows(format, rows) {
             if (!Array.isArray(rows)) return [];
-            if (format === 'compact_comp_v1') {
+            if (format === 'compact_comp_v1' || format === 'compact_comp_v2') {
                 const len = rows.length;
                 const out = new Array(len);
                 for (let i = 0; i < len; i++) {
@@ -6780,6 +6780,7 @@ DST: 22. 지티테크`;
                         ProcType: r[14] || '',
                         SpecProc: r[15] || '',
                         IsInhouse: !!r[16],
+                        ProdYm: r[17] || 0,
                         _compLower: comp.toLowerCase(),
                         _descLower: desc.toLowerCase(),
                         _parentLower: parentMat.toLowerCase(),
@@ -6878,12 +6879,20 @@ DST: 22. 지티테크`;
             }
 
             // Precompute _isNoHistory and search blobs once
+            // 시스템 생산 이력X: 서버의 "부품 생산 이력 대장"(과거 SAP 이력 누적, 품번 → 최초 생산년월)에
+            // 이 행의 생산월보다 이른 기록이 없을 때만 해당. 대장이 없으면 현재 조회 데이터 기준으로 판정.
+            const histMap = componentFirstYmMap;
             for (let l = 0; l < allLists.length; l++) {
                 const list = allLists[l];
                 for (let i = 0, len = list.length; i < len; i++) {
                     const c = list[i];
-                    const minOrder = compMinMonthOrder[c.Component];
-                    c._isNoHistory = (minOrder !== undefined && c._monthOrder === minOrder);
+                    const firstYm = histMap && c.ProdYm ? histMap[(c.Component || '').trim().toUpperCase()] : undefined;
+                    if (firstYm !== undefined) {
+                        c._isNoHistory = firstYm >= c.ProdYm;
+                    } else {
+                        const minOrder = compMinMonthOrder[c.Component];
+                        c._isNoHistory = (minOrder !== undefined && c._monthOrder === minOrder);
+                    }
                 }
             }
 
@@ -6895,6 +6904,30 @@ DST: 22. 지티테크`;
             }
         }
 
+        // 부품 생산 이력 대장 (품번 → 최초 생산년월 YYYYMM). 서버가 SAP 동기화마다 누적 갱신
+        let componentFirstYmMap = null;
+        let componentHistoryInfo = null;
+        async function loadComponentHistory() {
+            try {
+                const res = await fetch('/api/component-history');
+                if (!res.ok) return false;
+                const data = await res.json();
+                if (!data || !data.firstYm) return false;
+                const changed = !componentHistoryInfo || !data.info || componentHistoryInfo.updatedAt !== data.info.updatedAt;
+                componentFirstYmMap = data.firstYm;
+                componentHistoryInfo = data.info || null;
+                const lbl = document.getElementById('comp-no-history-label');
+                if (lbl && componentHistoryInfo && componentHistoryInfo.earliestYm) {
+                    const y = String(componentHistoryInfo.earliestYm);
+                    lbl.title = `부품 생산 이력 대장 기준: ${y.slice(2, 4)}.${y.slice(4, 6)}월 이후 SAP 소요 기록 ${componentHistoryInfo.components.toLocaleString()}개 품번 중, 해당 생산월 이전 소요 기록이 없는 부품만 표시합니다. (SAP 동기화 때마다 이력이 누적됩니다)`;
+                }
+                return changed;
+            } catch (e) {
+                console.warn('[ComponentHistory] load failed:', e);
+                return false;
+            }
+        }
+
         async function loadSavedSapFiles() {
             if (isLoadingSapFiles) return;
             isLoadingSapFiles = true;
@@ -6903,6 +6936,8 @@ DST: 22. 지티테크`;
                 const types = ['1842', '1840', 'component_1842', 'component_1840'];
                 let anyChanged = false;
                 let latestMtime = null;
+
+                if (await loadComponentHistory()) anyChanged = true;
 
                 await Promise.all(types.map(async (type) => {
                     const knownMtime = loadedSapMtimes[type] || 0;
