@@ -751,7 +751,7 @@ app.post('/api/heartbeat', (req, res) => {
 });
 
 // SAP ERP 자동 동기화 API (관리자 전용)
-const { runSapSync, getSyncStatus } = require('./sap_automation/sync_engine');
+const { runSapSync, getSyncStatus, isNamsanVer } = require('./sap_automation/sync_engine');
 
 app.post('/api/sync-sap', requireAdmin, async (req, res) => {
     try {
@@ -829,9 +829,14 @@ app.get('/api/sync-sap/status', (req, res) => {
         if (!status.running && maxMtimeMs > 0) {
             const finishedMs = status.finishedAt ? new Date(status.finishedAt).getTime() : 0;
             if (!finishedMs || maxMtimeMs > finishedMs + 5000) {
+                // 파일이 기록된 동기화 결과보다 최신이면(수동 업로드/중단된 동기화 등) 종료 시각을 파일 기준으로 보정하되,
+                // 이전 동기화의 시작 시각과 섞여 소요시간이 비정상(예: 1414분)으로 표시되지 않도록 시작 시각도 재산정
                 status.finishedAt = new Date(maxMtimeMs).toISOString();
-                if (!status.startedAt && minMtimeMs < maxMtimeMs && (maxMtimeMs - minMtimeMs) < 6 * 3600 * 1000) {
-                    status.startedAt = new Date(minMtimeMs).toISOString();
+                const startedMs = status.startedAt ? new Date(status.startedAt).getTime() : 0;
+                if (!startedMs || startedMs > maxMtimeMs || (maxMtimeMs - startedMs) > 6 * 3600 * 1000) {
+                    status.startedAt = (minMtimeMs < maxMtimeMs && (maxMtimeMs - minMtimeMs) < 6 * 3600 * 1000)
+                        ? new Date(minMtimeMs).toISOString()
+                        : null;
                 }
             }
         }
@@ -891,11 +896,12 @@ function parsePlanMhtml(filePath) {
     const soToSerial = new Map();
     const orderToMonth = new Map();
     const orderToMatDesc = new Map();
-    if (!fs.existsSync(filePath)) return { orderToSerial, soToSerial, orderToMonth, orderToMatDesc };
+    const orderToVer = new Map();
+    if (!fs.existsSync(filePath)) return { orderToSerial, soToSerial, orderToMonth, orderToMatDesc, orderToVer };
 
     try {
         const content = fs.readFileSync(filePath, 'utf8');
-        let idxSerial = -1, idxSO = -1, idxOrder = -1, idxMonth = -1, idxMatDesc = -1;
+        let idxSerial = -1, idxSO = -1, idxOrder = -1, idxMonth = -1, idxMatDesc = -1, idxVer = -1;
         let hasHeaders = false;
 
         forEachMhtmlRow(content, (cells, rowIdx) => {
@@ -907,6 +913,7 @@ function parsePlanMhtml(filePath) {
                     idxOrder = headers.findIndex(h => h === 'ORDER' || (h.includes('ORDER') && !h.includes('TYPE') && !h.includes('S/O')));
                     idxMonth = headers.findIndex(h => h.includes('PROD.MON') || h.includes('PROD.MONTH') || h.includes('생산월'));
                     idxMatDesc = headers.findIndex(h => h.includes('MATERIAL DESCRIPTION') || h.includes('자재내역'));
+                    idxVer = headers.findIndex(h => h === 'VER.' || h === 'VER' || h === '버전');
                     hasHeaders = true;
                     return;
                 }
@@ -923,11 +930,13 @@ function parsePlanMhtml(filePath) {
             if (so && so !== '0' && so !== '-' && serial) soToSerial.set(so, serial);
             if (order && month) orderToMonth.set(order, month);
             if (order && matDesc) orderToMatDesc.set(order, matDesc);
+            const ver = idxVer !== -1 ? (cells[idxVer] || '') : '';
+            if (order && ver) orderToVer.set(order, ver);
         });
     } catch (e) {
         console.error('[SAP Diff] parsePlanMhtml error:', e.message);
     }
-    return { orderToSerial, soToSerial, orderToMonth, orderToMatDesc };
+    return { orderToSerial, soToSerial, orderToMonth, orderToMatDesc, orderToVer };
 }
 
 function parseComponentMhtml(filePath, planData = null) {
@@ -937,7 +946,7 @@ function parseComponentMhtml(filePath, planData = null) {
     let idxPlant = -1, idxSerial = -1, idxSO = -1, idxOrder = -1, idxMonth = -1;
     let idxMat = -1, idxMatDesc = -1, idxComp = -1, idxCompDesc = -1, idxQty = -1;
     let idxUnit = -1, idxDel = -1, idxWareCtrl = -1, idxSortStr = -1;
-    let idxInvName = -1, idxInvCode = -1;
+    let idxInvName = -1, idxInvCode = -1, idxProdVer = -1;
     let hasHeaders = false;
     const records = [];
 
@@ -959,6 +968,7 @@ function parseComponentMhtml(filePath, planData = null) {
                 idxDel = headers.findIndex(h => h.includes('DELETED ITEM') || h.includes('DELETED') || h.includes('삭제'));
                 idxWareCtrl = headers.findIndex(h => h.includes('WAREHOUSE CONTROLLER') || h.includes('창고관리자') || h.includes('창고 관리자'));
                 idxSortStr = headers.findIndex(h => h.includes('SORT STRING') || h.includes('정렬 문자열') || h.includes('정렬'));
+                idxProdVer = headers.findIndex(h => h === 'PRODUCTION VERSION' || h.includes('PRODUCTION VERSION') || h.includes('생산버전'));
                 const invIndices = headers
                     .map((h, i) => (h.includes('INV.MANAGER') || h.includes('INV. MANAGER') || h.includes('INVENTORY MANAGER') || h.includes('재고관리자') || h.includes('담당자')) ? i : -1)
                     .filter(i => i !== -1);
@@ -990,15 +1000,20 @@ function parseComponentMhtml(filePath, planData = null) {
         const sortStr = idxSortStr !== -1 ? (cells[idxSortStr] || '').trim() : '';
         const isUnitA = (wareCtrl === 'PS' || wareCtrl === 'PZ' || wareCtrlDesc.includes('A급') || sortStr.includes('A급'));
 
-        // A급 유니트(PS, PZ, A급)는 하위 소요량(가공품) 변동 분석 대상에서 조기 제외 (성능 극대화)
-        if (isUnitA || wareCtrl === 'PS' || wareCtrl === 'PZ') return;
-
-        const qty = parseFloat((cells[idxQty] || '0').replace(/,/g, '')) || 0;
-        if (qty <= 0) return;
-
         const plant = cells[idxPlant] || '';
         const soOrder = cells[idxSO] || '';
         const order = cells[idxOrder] || '';
+
+        // A급 유니트(PS, PZ)는 1840 남산 자체 라인(Ver 0AM*/0AT*/0ARD) 오더만 변동 분석에 포함
+        // (협력사/공정외주 오더 및 1842 성주의 A급 유니트는 제외)
+        let prodVer = idxProdVer !== -1 ? (cells[idxProdVer] || '').trim() : '';
+        if (!prodVer && planData && planData.orderToVer) {
+            prodVer = planData.orderToVer.get(order) || '';
+        }
+        if (isUnitA && !(plant === '1840' && isNamsanVer(prodVer))) return;
+
+        const qty = parseFloat((cells[idxQty] || '0').replace(/,/g, '')) || 0;
+        if (qty <= 0) return;
         let serial = cells[idxSerial] || '';
         let prodMonth = cells[idxMonth] || '';
         let matDesc = cells[idxMatDesc] || '';
@@ -1038,6 +1053,7 @@ function parseComponentMhtml(filePath, planData = null) {
             wareCtrlDesc,
             sortStr,
             isUnitA,
+            prodVer,
             invManagerName,
             invManagerCode,
             invManager
@@ -1062,13 +1078,14 @@ function loadComponentDataset(snapshotId) {
         try { return fs.existsSync(p) ? fs.statSync(p).mtimeMs : 0; } catch (e) { return 0; }
     }).join('_');
 
-    const memKey = `v3:${snapshotId}:${mtimeSig}`;
+    // v4: 1840 남산 자체 라인 A급 유니트 포함
+    const memKey = `v4:${snapshotId}:${mtimeSig}`;
     if (sapDiffMemoryCache.has(memKey)) {
         return sapDiffMemoryCache.get(memKey);
     }
 
     const safeSnapId = String(snapshotId || 'current').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const diskDiffCachePath = path.join(SAP_CACHE_DIR, `diff_v3_${safeSnapId}.cache.json`);
+    const diskDiffCachePath = path.join(SAP_CACHE_DIR, `diff_v4_${safeSnapId}.cache.json`);
     if (fs.existsSync(diskDiffCachePath)) {
         try {
             const cachedDisk = JSON.parse(fs.readFileSync(diskDiffCachePath, 'utf8'));
@@ -1571,7 +1588,8 @@ function buildDiffExcelBuffer(changes, options = {}) {
             '단위': c.unit || '',
             '이전 소요량': c.oldQty,
             '최신 소요량': c.newQty,
-            '소요량 차이(+/-)': c.diffQty
+            '소요량 차이(+/-)': c.diffQty,
+            '자재구분': c.isUnitA ? `A급 유니트(${c.wareCtrl || 'PS/PZ'})` : '사내 가공품'
         });
         return row;
     });
@@ -1586,7 +1604,7 @@ function buildDiffExcelBuffer(changes, options = {}) {
         { wch: 14 }, { wch: 12 }, { wch: 16 },
         { wch: 14 }, { wch: 10 }, { wch: 14 }, { wch: 28 },
         { wch: 18 }, { wch: 18 }, { wch: 32 }, { wch: 16 },
-        { wch: 16 }, { wch: 8 }, { wch: 12 }, { wch: 12 }, { wch: 14 }
+        { wch: 16 }, { wch: 8 }, { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 16 }
     );
     ws['!cols'] = cols;
     XLSX.utils.book_append_sheet(wb, ws, 'ERP설변_가공품변동');
@@ -1755,7 +1773,10 @@ function buildDiffEmailHtml(summary, groupedChanges, baseTitle, targetTitle, opt
             partNumHtml = `<div style="font-family:${numFontStack}; font-size:10.5pt; font-weight:700; color:#0284c7;">${escapeHtml(c.component || '-')}</div>`;
         }
 
-        let partDescHtml = `<div style="font-family:${fontStack}; font-weight:600; color:#0f172a; font-size:10pt;">${escapeHtml(c.compDesc || '-')}</div>`;
+        const unitABadgeMail = c.isUnitA
+            ? `<span style="font-family:${fontStack}; background:#fef3c7; color:#92400e; border:1px solid #fcd34d; padding:0 5px; border-radius:4px; font-size:8.5pt; font-weight:700; margin-right:4px;">A급 ${escapeHtml(c.wareCtrl || '')}</span>`
+            : '';
+        let partDescHtml = `<div style="font-family:${fontStack}; font-weight:600; color:#0f172a; font-size:10pt;">${unitABadgeMail}${escapeHtml(c.compDesc || '-')}</div>`;
         if (c.changeType === 'REPLACED' && c.oldCompDesc && c.oldCompDesc !== c.compDesc) {
             partDescHtml += `<div style="font-family:${fontStack}; font-size:9pt; color:#64748b; margin-top:3px;">이전 품명: ${escapeHtml(c.oldCompDesc)}</div>`;
         }

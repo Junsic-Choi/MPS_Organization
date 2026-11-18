@@ -1,5 +1,12 @@
 Option Explicit
-Dim SapGuiAuto, application, connection, session
+Dim SapGuiAuto, application, connection, session, wshEnv, sesArg, exportDir, exportFile
+Set wshEnv = CreateObject("WScript.Shell").Environment("PROCESS")
+sesArg = Trim(wshEnv("SAP_SES"))
+exportDir = Trim(wshEnv("SAP_EXPORT_DIR"))
+exportFile = Trim(wshEnv("SAP_EXPORT_FILE"))
+If exportDir = "" Then exportDir = CreateObject("WScript.Shell").ExpandEnvironmentStrings("%USERPROFILE%") & "\Documents\SAP\SAP GUI"
+If exportFile = "" Then exportFile = "export_" & Year(Now) & Right("0" & Month(Now), 2) & Right("0" & Day(Now), 2) & "_" & Right("0" & Hour(Now), 2) & Right("0" & Minute(Now), 2) & Right("0" & Second(Now), 2) & "_" & Replace(CStr(Int(Timer * 10)), ".", "") & ".MHTML"
+
 On Error Resume Next
 Set SapGuiAuto = GetObject("SAPGUI")
 If Err.Number <> 0 Or SapGuiAuto Is Nothing Then
@@ -24,7 +31,17 @@ If connection.Children.Count = 0 Then
     WScript.Quit 4
 End If
 
-Set session = connection.Children(0)
+Set session = Nothing
+If sesArg <> "" Then
+    Err.Clear
+    Set session = application.findById(connection.Id & "/ses[" & sesArg & "]")
+    If Err.Number <> 0 Or session Is Nothing Then
+        WScript.Echo "ERROR_NO_SESSION: SAP session ses[" & sesArg & "] not found."
+        WScript.Quit 4
+    End If
+Else
+    Set session = connection.Children(0)
+End If
 If IsObject(WScript) Then
     WScript.ConnectObject session,     "on"
     WScript.ConnectObject application, "on"
@@ -33,6 +50,13 @@ On Error GoTo 0
 
 On Error Resume Next
 session.findById("wnd[0]").maximize
+' Close leftover popups from a previous run (replaces separate return_home.vbs calls)
+Dim popRetry
+For popRetry = 1 To 3
+    Err.Clear
+    session.findById("wnd[1]/tbar[0]/btn[12]").press
+    If Err.Number <> 0 Then Exit For
+Next
 On Error GoTo 0
 
 Dim plant, startMonth, endMonth
@@ -56,11 +80,12 @@ session.findById("wnd[0]/usr/ctxtSO_VERID-HIGH").text = ""
 session.findById("wnd[0]/usr/ctxtSO_MATNR-LOW").text = ""
 session.findById("wnd[0]/usr/ctxtSO_MATNR-HIGH").text = ""
 On Error GoTo 0
+WScript.StdOut.WriteLine "INPUT_DONE"
 session.findById("wnd[0]").sendVKey 8
 
 Dim grid, retry
 Set grid = Nothing
-For retry = 1 To 30
+For retry = 1 To 60
     Err.Clear
     On Error Resume Next
     Set grid = session.findById("wnd[0]/usr/cntlCC_CONTAINER_0100/shellcont/shell/shellcont/shell")
@@ -68,7 +93,7 @@ For retry = 1 To 30
         On Error GoTo 0
         Exit For
     End If
-    WScript.Sleep 1000
+    WScript.Sleep 500
 Next
 On Error GoTo 0
 If grid Is Nothing Then
@@ -81,44 +106,6 @@ If grid.rowCount = 0 Then
     WScript.Quit 6
 End If
 
-grid.currentCellRow = 1
-grid.contextMenu
-grid.selectContextMenuItem "&XXL"
-
-HandleExportPopups
-
-WScript.Echo "SUCCESS: ZPPM6680 completed for Plant " & plant
+' Export (XXL) runs separately via export_grid.vbs, serialized across sessions by sync_engine.js
+WScript.StdOut.WriteLine "QUERY_DONE:" & grid.rowCount
 WScript.Quit 0
-
-Sub HandleExportPopups()
-    Dim loopCount, wnd, uniqueFn
-    uniqueFn = "export_" & Year(Now) & Right("0" & Month(Now), 2) & Right("0" & Day(Now), 2) & "_" & Right("0" & Hour(Now), 2) & Right("0" & Minute(Now), 2) & Right("0" & Second(Now), 2) & "_" & Replace(CStr(Int(Timer * 10)), ".", "") & ".MHTML"
-    For loopCount = 1 To 25
-        WScript.Sleep 1000
-        On Error Resume Next
-        Err.Clear
-        Set wnd = session.findById("wnd[1]")
-        If Err.Number = 0 And Not wnd Is Nothing Then
-            Err.Clear
-            wnd.findById("usr/ctxtDY_PATH").text = "C:\Users\i0215099\Documents\SAP\SAP GUI"
-            Err.Clear
-            wnd.findById("usr/ctxtDY_FILENAME").text = uniqueFn
-            Err.Clear
-            wnd.findById("tbar[0]/btn[11]").press
-            If Err.Number <> 0 Then
-                Err.Clear
-                wnd.findById("tbar[0]/btn[8]").press
-                If Err.Number <> 0 Then
-                    Err.Clear
-                    wnd.findById("tbar[0]/btn[0]").press
-                End If
-            End If
-        Else
-            If loopCount >= 3 Then
-                On Error GoTo 0
-                Exit Sub
-            End If
-        End If
-        On Error GoTo 0
-    Next
-End Sub

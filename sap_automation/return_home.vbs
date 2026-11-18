@@ -1,5 +1,12 @@
 Option Explicit
-Dim SapGuiAuto, application, connection, session
+Dim SapGuiAuto, application, connection, session, wshEnv, sesArg, exportDir, exportFile
+Set wshEnv = CreateObject("WScript.Shell").Environment("PROCESS")
+sesArg = Trim(wshEnv("SAP_SES"))
+exportDir = Trim(wshEnv("SAP_EXPORT_DIR"))
+exportFile = Trim(wshEnv("SAP_EXPORT_FILE"))
+If exportDir = "" Then exportDir = CreateObject("WScript.Shell").ExpandEnvironmentStrings("%USERPROFILE%") & "\Documents\SAP\SAP GUI"
+If exportFile = "" Then exportFile = "export_" & Year(Now) & Right("0" & Month(Now), 2) & Right("0" & Day(Now), 2) & "_" & Right("0" & Hour(Now), 2) & Right("0" & Minute(Now), 2) & Right("0" & Second(Now), 2) & "_" & Replace(CStr(Int(Timer * 10)), ".", "") & ".MHTML"
+
 On Error Resume Next
 Set SapGuiAuto = GetObject("SAPGUI")
 If Err.Number <> 0 Or SapGuiAuto Is Nothing Then
@@ -24,7 +31,17 @@ If connection.Children.Count = 0 Then
     WScript.Quit 4
 End If
 
-Set session = connection.Children(0)
+Set session = Nothing
+If sesArg <> "" Then
+    Err.Clear
+    Set session = application.findById(connection.Id & "/ses[" & sesArg & "]")
+    If Err.Number <> 0 Or session Is Nothing Then
+        WScript.Echo "ERROR_NO_SESSION: SAP session ses[" & sesArg & "] not found."
+        WScript.Quit 4
+    End If
+Else
+    Set session = connection.Children(0)
+End If
 If IsObject(WScript) Then
     WScript.ConnectObject session,     "on"
     WScript.ConnectObject application, "on"
@@ -33,6 +50,13 @@ On Error GoTo 0
 
 On Error Resume Next
 session.findById("wnd[0]").maximize
+' Close leftover popups from a previous run (replaces separate return_home.vbs calls)
+Dim popRetry
+For popRetry = 1 To 3
+    Err.Clear
+    session.findById("wnd[1]/tbar[0]/btn[12]").press
+    If Err.Number <> 0 Then Exit For
+Next
 On Error GoTo 0
 
 Dim dRetry

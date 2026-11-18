@@ -1097,7 +1097,7 @@
                                 <span>ERP 설계변경(설변) 및 하위 가공품 소요량 변동 분석</span>
                                 <span id="diff-status-badge" style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: rgba(59,130,246,0.15); color: #60a5fa; font-weight: 600;">실시간 비교 완료</span>
                             </div>
-                            <div style="font-size: 0.8rem; color: var(--text-secondary);">동기화 시점 간 ZPPR6470(가공품 소요량)의 신규 부품 투입, 단종/삭제, 소요 수량 증감을 즉시 추적합니다. <span style="color: #60a5fa; font-weight: 600;">(A급 유니트 제외, 순수 사내 가공품 전용)</span></div>
+                            <div style="font-size: 0.8rem; color: var(--text-secondary);">동기화 시점 간 ZPPR6470(가공품 소요량)의 신규 부품 투입, 단종/삭제, 소요 수량 증감을 즉시 추적합니다. <span style="color: #60a5fa; font-weight: 600;">(사내 가공품 + A급 유니트는 1840 남산 자체 라인만 포함)</span></div>
                         </div>
                     </div>
                     <div style="display: flex; align-items: center; gap: 12px;">
@@ -1217,6 +1217,7 @@
                         <button class="diff-type-btn" onclick="setDiffTypeFilter('NEW')" id="diff-type-NEW" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">🆕 신규투입</button>
                         <button class="diff-type-btn" onclick="setDiffTypeFilter('DELETED')" id="diff-type-DELETED" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">❌ 제외/단종</button>
                         <button class="diff-type-btn" onclick="setDiffTypeFilter('QTY_CHANGE')" id="diff-type-QTY_CHANGE" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">⚠️ 수량변동</button>
+                        <button class="diff-type-btn" onclick="setDiffTypeFilter('UNIT_A')" id="diff-type-UNIT_A" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;" title="1840 남산 자체 라인(Ver 0AM*/0AT*)의 A급 유니트(창고관리자 PS/PZ) 변동만 표시합니다.">⭐ A급 유니트(남산)</button>
                         <button class="diff-type-btn" onclick="setDiffTypeFilter('UNREG_DIFF')" id="diff-type-UNREG_DIFF" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 700; border: 1px solid rgba(244,63,94,0.45); background: transparent; color: #f43f5e; cursor: pointer;" title="설변/신규 변동 품목 중 담당자(Inv.Manager)가 미등록된 항목만 표시합니다.">🚨 변동중 미등록</button>
                         <button class="diff-type-btn" onclick="setDiffTypeFilter('UNREG_ALL')" id="diff-type-UNREG_ALL" style="padding: 0.28rem 0.65rem; border-radius: 5px; font-size: 0.74rem; font-weight: 700; border: 1px solid rgba(244,63,94,0.45); background: transparent; color: #f43f5e; cursor: pointer;" title="현재 전체 생산계획(1840/1842) 내 모든 사내 가공품 중 담당자(Inv.Manager) 미등록 초도품/품번 전체를 조회합니다.">🔍 전체 초도/미등록품번</button>
                     </div>
@@ -2586,7 +2587,9 @@ DST: 22. 지티테크`;
                     wasSyncRunning = true;
                     const step = data.currentStep || 1;
                     const total = data.totalSteps || 4;
-                    const pct = Math.min(100, Math.round((step / total) * 100));
+                    const pct = typeof data.progressPct === 'number'
+                        ? Math.max(0, Math.min(99, Math.round(data.progressPct)))
+                        : Math.min(100, Math.round((step / total) * 100));
 
                     if (badge) {
                         badge.style.background = 'rgba(234, 179, 8, 0.2)';
@@ -2615,12 +2618,15 @@ DST: 22. 지티테크`;
                     }
 
                     resetCardHighlights();
-                    const activeCardId = step === 1 ? 'sap-card-1840' : (step === 2 ? 'sap-card-comp-1840' : (step === 3 ? 'sap-card-1842' : 'sap-card-comp-1842'));
-                    const activeCard = document.getElementById(activeCardId);
-                    if (activeCard) {
-                        activeCard.style.borderColor = '#38bdf8';
-                        activeCard.style.background = 'rgba(56, 189, 248, 0.12)';
-                    }
+                    const stepCardId = step === 1 ? 'sap-card-1840' : (step === 2 ? 'sap-card-comp-1840' : (step === 3 ? 'sap-card-1842' : 'sap-card-comp-1842'));
+                    const activeCardIds = Array.isArray(data.activeCards) && data.activeCards.length > 0 ? data.activeCards : [stepCardId];
+                    activeCardIds.forEach(cardId => {
+                        const activeCard = document.getElementById(cardId);
+                        if (activeCard) {
+                            activeCard.style.borderColor = '#38bdf8';
+                            activeCard.style.background = 'rgba(56, 189, 248, 0.12)';
+                        }
+                    });
                 } else {
                     resetCardHighlights();
                     if (syncBtn) {
@@ -3269,7 +3275,7 @@ DST: 22. 지티테크`;
                 toggleDiffGroupMode();
             }
             currentDiffType = type;
-            ['ALL', 'REPLACED', 'NEW', 'DELETED', 'QTY_CHANGE', 'UNREG_DIFF', 'UNREG_ALL'].forEach(t => {
+            ['ALL', 'REPLACED', 'NEW', 'DELETED', 'QTY_CHANGE', 'UNIT_A', 'UNREG_DIFF', 'UNREG_ALL'].forEach(t => {
                 const btn = document.getElementById(`diff-type-${t}`);
                 if (!btn) return;
                 const isUnregBtn = (t === 'UNREG_DIFF' || t === 'UNREG_ALL');
@@ -3302,6 +3308,8 @@ DST: 22. 지티테크`;
                 if (currentDiffPlant !== 'ALL' && c.plant !== currentDiffPlant) return false;
                 if (currentDiffType === 'UNREG_DIFF') {
                     if (c.changeType === 'DELETED' || c.invManager) return false;
+                } else if (currentDiffType === 'UNIT_A') {
+                    if (!c.isUnitA) return false;
                 } else if (currentDiffType !== 'ALL' && currentDiffType !== 'UNREG_ALL') {
                     if (c.changeType !== currentDiffType) return false;
                 }
@@ -3440,6 +3448,10 @@ DST: 22. 지티테크`;
                     ? `<div style="font-size: 0.71rem; color: var(--text-secondary); margin-top: 2px;">${c.material}</div>`
                     : '';
 
+                const unitABadge = c.isUnitA
+                    ? `<span title="창고관리자 ${c.wareCtrl || 'PS/PZ'} · A급 유니트 (남산 자체 라인)" style="display: inline-block; background: rgba(245, 158, 11, 0.16); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.4); padding: 1px 6px; border-radius: 4px; font-weight: 800; font-size: 0.66rem; margin-right: 5px; vertical-align: middle;">⭐ A급 ${c.wareCtrl || ''}</span>`
+                    : '';
+
                 let compCodeHtml = '';
                 let compDescHtml = '';
                 if (c.changeType === 'REPLACED') {
@@ -3500,7 +3512,7 @@ DST: 22. 지티테크`;
                         ${matSub}
                     </td>
                     <td style="padding: 10px 10px;">${compCodeHtml}</td>
-                    <td style="padding: 10px 10px; color: var(--text-primary);" title="${c.oldCompDesc && c.oldCompDesc !== c.compDesc ? `${c.oldCompDesc} ➔ ${c.compDesc}` : (c.compDesc || '')}">${compDescHtml}</td>
+                    <td style="padding: 10px 10px; color: var(--text-primary);" title="${c.oldCompDesc && c.oldCompDesc !== c.compDesc ? `${c.oldCompDesc} ➔ ${c.compDesc}` : (c.compDesc || '')}">${unitABadge}${compDescHtml}</td>
                     <td style="padding: 10px 10px; text-align: center; white-space: nowrap;">${invMgrHtml}</td>
                     <td style="padding: 10px 12px; text-align: right; white-space: nowrap;">
                         <div style="color: var(--text-primary);"><span style="color: var(--text-secondary);">${Number(c.oldQty).toLocaleString()}</span> ➔ <b>${Number(c.newQty).toLocaleString()}</b><span style="font-size: 0.7rem; color: var(--text-secondary);">${unitStr}</span></div>
