@@ -318,11 +318,67 @@ function forEachMhtmlRow(rawContent, rowCallback) {
 }
 
 // v2: 행 마지막에 생산년월(YYYYMM) 추가 → 연도 경계(27.01 < 26.10 오판) 해소 및 부품 생산 이력 판정에 사용
-const COMPACT_COMP_FORMAT = 'compact_comp_v2';
+// v3: [7] 완제품 = Material Number(오더 자재)로 변경, [18] 바로 위 조립품(Parent Mat.) 추가
+const COMPACT_COMP_FORMAT = 'compact_comp_v3';
+
+// 생산계획(ZPPM6680)에서 오더 → 시리얼, S/O → 시리얼(호기가 1대뿐인 S/O만) 매핑 생성
+// 부품 소요(ZPPR6470)의 계획 오더 행은 시리얼이 비어 있는 경우가 있어 이 매핑으로 보완
+function buildPlanSerialMaps(planPath) {
+    const orderToSerial = new Map();
+    const soSerials = new Map();
+    if (!planPath || !fs.existsSync(planPath)) return null;
+    let idxSerial = -1, idxSO = -1, idxOrder = -1;
+    let hasHeaders = false;
+    forEachMhtmlRow(fs.readFileSync(planPath, 'utf8'), (cells, rowIdx) => {
+        if (!hasHeaders) {
+            if (rowIdx > 5) return;
+            const up = cells.map(c => c.toUpperCase());
+            if (up.some(h => h.includes('SERIAL')) && up.some(h => h.includes('ORDER'))) {
+                idxSerial = up.findIndex(h => h.includes('SERIAL'));
+                idxSO = up.findIndex(h => h.includes('SALES DOC'));
+                idxOrder = up.findIndex(h => h === 'ORDER');
+                hasHeaders = true;
+            }
+            return;
+        }
+        const serial = (cells[idxSerial] || '').trim();
+        if (!serial || serial === '-') return;
+        const order = idxOrder !== -1 ? (cells[idxOrder] || '').trim() : '';
+        const so = idxSO !== -1 ? (cells[idxSO] || '').trim() : '';
+        if (order) orderToSerial.set(order, serial);
+        if (so && so !== '0') {
+            if (!soSerials.has(so)) soSerials.set(so, new Set());
+            soSerials.get(so).add(serial);
+        }
+    });
+    const soToSerial = new Map();
+    for (const [so, set] of soSerials) {
+        if (set.size === 1) soToSerial.set(so, [...set][0]);
+    }
+    return { orderToSerial, soToSerial };
+}
+
+function getPlanPathForComponentType(type) {
+    const uploadDir = process.pkg ? path.dirname(process.execPath) : __dirname;
+    const plant = type.replace('component_', '');
+    return path.join(uploadDir, `sap_${plant}.mhtml`);
+}
+
+function getPlanSignature(type) {
+    if (!type.startsWith('component')) return '';
+    try {
+        const st = fs.statSync(getPlanPathForComponentType(type));
+        return `${st.size}:${Math.round(st.mtimeMs)}`;
+    } catch (e) {
+        return 'none';
+    }
+}
 
 function parseSapMhtmlServerSide(filePath, type) {
     const rawContent = fs.readFileSync(filePath, 'utf8');
     const isComponent = type.startsWith('component');
+    const planMaps = isComponent ? buildPlanSerialMaps(getPlanPathForComponentType(type)) : null;
+    let serialFilled = 0;
     const rows = [];
     const previewSampleRows = [];
     let previewHeaders = [];
@@ -359,7 +415,12 @@ function parseSapMhtmlServerSide(filePath, type) {
                         component: findIdx(['COMPONENT', '하위자재', '부품']),
                         compDesc: findIdx(['COMP.DESC.', 'COMP.DESC', '자재명', '부품명']),
                         qty: findIdx(['REQUIREMENT QUANTITY', 'REQUIREMENT QTY', '소요량', '소요']),
-                        parentMat: findIdx(['MATERIAL NUMBER', 'MATERIAL', 'PARENT MAT.', '모자재']),
+                        // 완제품(오더 자재) = 'Material Number'. 'Parent Mat.'는 BOM상 바로 위 조립품(서브 ASSY)이라 별도 보관
+                        parentMat: (() => {
+                            const i = headerCells.findIndex(cell => cell === 'MATERIAL NUMBER');
+                            return i !== -1 ? i : findIdx(['MATERIAL', 'PARENT MAT.', '모자재']);
+                        })(),
+                        directParent: findIdx(['PARENT MAT.', '모자재']),
                         reqDate: findIdx(['REQUIREMENT DATE', '소요예정일']),
                         sortString: findIdx(['SORT STRING', '정렬 문자열', '정렬']),
                         deletedItem: findIdx(['DELETED ITEM', 'DELETED', 'DELETE ITEM', '삭제']),
@@ -427,10 +488,22 @@ function parseSapMhtmlServerSide(filePath, type) {
             const isInhouse = procType ? (procType === 'E' || (plant === '1842' && !isUnitA)) : (!isUnitA);
             const prodYm = dateDigits.length >= 6 ? Number(dateDigits.substring(0, 6)) : 0;
 
+            // 시리얼이 비어 있는 계획 오더 행은 생산계획에서 보완 (오더 기준 → 호기 1대뿐인 S/O 기준)
+            let serial = (cells[mapping.serial] || '').trim();
+            if ((!serial || serial === '-') && planMaps) {
+                const orderNo = (cells[mapping.order] || '').trim();
+                const soNo = (cells[mapping.salesDoc] || '').trim();
+                const filled = planMaps.orderToSerial.get(orderNo) || planMaps.soToSerial.get(soNo) || '';
+                if (filled) {
+                    serial = filled;
+                    serialFilled++;
+                }
+            }
+
             rows.push([
                 mNum + '월',
                 cells[mapping.salesDoc] || '',
-                cells[mapping.serial] || '',
+                serial,
                 cells[mapping.order] || '',
                 cells[mapping.component] || '',
                 cells[mapping.compDesc] || '',
@@ -445,7 +518,8 @@ function parseSapMhtmlServerSide(filePath, type) {
                 procType,
                 specProc,
                 isInhouse ? 1 : 0,
-                prodYm
+                prodYm,
+                mapping.directParent !== -1 ? (cells[mapping.directParent] || '') : ''
             ]);
         } else {
             rows.push([
@@ -462,8 +536,12 @@ function parseSapMhtmlServerSide(filePath, type) {
         }
     });
 
+    if (isComponent) {
+        console.log(`[SAP Cache] ${type}: 생산계획으로 시리얼 보완 ${serialFilled}행`);
+    }
     return {
         format: isComponent ? COMPACT_COMP_FORMAT : 'compact_plan_v1',
+        planSig: isComponent ? getPlanSignature(type) : '',
         totalRows: totalRawRows,
         previewHeaders,
         previewSampleRows,
@@ -480,8 +558,10 @@ function getOrBuildSapCache(type) {
     }
 
     const stat = fs.statSync(filePath);
+    // 부품 소요 캐시는 생산계획(시리얼 보완용) 파일이 바뀌어도 다시 생성
+    const planSig = getPlanSignature(type);
     const mem = sapParsedMemoryCache[type];
-    if (mem && mem.mtimeMs === stat.mtimeMs && mem.size === stat.size) {
+    if (mem && mem.mtimeMs === stat.mtimeMs && mem.size === stat.size && (mem.planSig || '') === planSig) {
         return mem;
     }
 
@@ -489,7 +569,7 @@ function getOrBuildSapCache(type) {
     if (fs.existsSync(diskCachePath)) {
         try {
             const diskData = JSON.parse(fs.readFileSync(diskCachePath, 'utf8'));
-            const formatOk = !type.startsWith('component') || diskData.format === COMPACT_COMP_FORMAT;
+            const formatOk = !type.startsWith('component') || (diskData.format === COMPACT_COMP_FORMAT && (diskData.planSig || '') === planSig);
             if (diskData && formatOk && diskData.mtimeMs === stat.mtimeMs && diskData.size === stat.size && Array.isArray(diskData.rows)) {
                 const apiPayload = {
                     success: true,
@@ -510,6 +590,7 @@ function getOrBuildSapCache(type) {
                     previewHeaders: diskData.previewHeaders || [],
                     previewSampleRows: diskData.previewSampleRows || [],
                     format: diskData.format,
+                    planSig,
                     rows: diskData.rows,
                     jsonBuffer: jsonBuf,
                     gzipBuffer: gzipBuf
@@ -531,6 +612,7 @@ function getOrBuildSapCache(type) {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         format: parsed.format,
+        planSig: parsed.planSig || '',
         totalRows: parsed.totalRows,
         previewHeaders: parsed.previewHeaders,
         previewSampleRows: parsed.previewSampleRows,
@@ -562,6 +644,7 @@ function getOrBuildSapCache(type) {
         previewHeaders: parsed.previewHeaders,
         previewSampleRows: parsed.previewSampleRows,
         format: parsed.format,
+        planSig: parsed.planSig || '',
         rows: parsed.rows,
         jsonBuffer: jsonBuf,
         gzipBuffer: gzipBuf

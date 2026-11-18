@@ -6637,11 +6637,12 @@ DST: 22. 지티테크`;
         let compMinMonthOrder = {};
         let selectedCompMaterials = [];
 
-        const allCompHeaders = ['Month', 'Model', 'ParentMat', 'SalesDoc', 'Serial', 'Component', 'CompDesc', 'Qty', 'WareCtrl', 'Category'];
+        const allCompHeaders = ['Month', 'Model', 'ParentMat', 'DirectParent', 'SalesDoc', 'Serial', 'Component', 'CompDesc', 'Qty', 'WareCtrl', 'Category'];
         const compHeaderLabels = {
             'Month': '생산월',
             'Model': '기종',
-            'ParentMat': '완제품 품번 (Parent Mat.)',
+            'ParentMat': '완제품 품번 (Material)',
+            'DirectParent': '상위 조립품 (Parent Mat.)',
             'SalesDoc': 'Sales Doc',
             'Serial': '시리얼번호',
             'Component': '가공품 품번 (Component)',
@@ -6661,6 +6662,13 @@ DST: 22. 지티테크`;
                     const parsed = JSON.parse(saved);
                     if (Array.isArray(parsed) && parsed.length > 0) {
                         compUserVisibleHeaders = parsed.filter(h => allCompHeaders.includes(h));
+                        // 신규 열(상위 조립품)은 기존 저장 설정에도 1회 자동 추가 (완제품 품번 바로 뒤)
+                        if (!localStorage.getItem('comp_direct_parent_added') && !compUserVisibleHeaders.includes('DirectParent')) {
+                            const pi = compUserVisibleHeaders.indexOf('ParentMat');
+                            compUserVisibleHeaders.splice(pi === -1 ? compUserVisibleHeaders.length : pi + 1, 0, 'DirectParent');
+                            localStorage.setItem('comp_user_visible_headers', JSON.stringify(compUserVisibleHeaders));
+                        }
+                        localStorage.setItem('comp_direct_parent_added', '1');
                     }
                 }
             } catch(e){}
@@ -6757,7 +6765,7 @@ DST: 22. 지티테크`;
 
         function unpackCompactSapRows(format, rows) {
             if (!Array.isArray(rows)) return [];
-            if (format === 'compact_comp_v1' || format === 'compact_comp_v2') {
+            if (format === 'compact_comp_v1' || format === 'compact_comp_v2' || format === 'compact_comp_v3') {
                 const len = rows.length;
                 const out = new Array(len);
                 for (let i = 0; i < len; i++) {
@@ -6785,9 +6793,10 @@ DST: 22. 지티테크`;
                         SpecProc: r[15] || '',
                         IsInhouse: !!r[16],
                         ProdYm: r[17] || 0,
+                        DirectParent: r[18] || '',
                         _compLower: comp.toLowerCase(),
                         _descLower: desc.toLowerCase(),
-                        _parentLower: parentMat.toLowerCase(),
+                        _parentLower: (parentMat + ' ' + (r[18] || '')).toLowerCase(),
                         _isSq: !!(sortStr && (sortStr === 'SQ' || sortStr.includes('SQ')))
                     };
                 }
@@ -7242,7 +7251,12 @@ DST: 22. 지티테크`;
                 component: findIdx(['COMPONENT', '하위자재', '부품']),
                 compDesc: findIdx(['COMP.DESC.', 'COMP.DESC', '자재명', '부품명']),
                 qty: findIdx(['REQUIREMENT QUANTITY', 'REQUIREMENT QTY', '소요량', '소요']),
-                parentMat: findIdx(['MATERIAL NUMBER', 'MATERIAL', 'PARENT MAT.', '모자재']),
+                // 완제품 = 'Material Number'(오더 자재), 'Parent Mat.' = 바로 위 조립품
+                parentMat: (() => {
+                    const i = headerCells.findIndex(cell => cell === 'MATERIAL NUMBER');
+                    return i !== -1 ? i : findIdx(['MATERIAL', 'PARENT MAT.', '모자재']);
+                })(),
+                directParent: findIdx(['PARENT MAT.', '모자재']),
                 reqDate: findIdx(['REQUIREMENT DATE', '소요예정일']),
                 sortString: findIdx(['SORT STRING', '정렬 문자열', '정렬']),
                 deletedItem: findIdx(['DELETED ITEM', 'DELETED', 'DELETE ITEM', '삭제']),
@@ -7297,6 +7311,7 @@ DST: 22. 지티테크`;
                     CompDesc: cells[mapping.compDesc] || '',
                     Qty: parseFloat(cells[mapping.qty]) || 0,
                     ParentMat: cells[mapping.parentMat] || '',
+                    DirectParent: mapping.directParent !== -1 ? (cells[mapping.directParent] || '') : '',
                     ReqDate: cells[mapping.reqDate] || '',
                     SortString: sortStr,
                     WareCtrl: wCtrl,
@@ -9670,6 +9685,7 @@ DST: 22. 지티테크`;
                         CompDesc: c.CompDesc,
                         Qty: c.Qty,
                         ParentMat: c.ParentMat,
+                        DirectParent: c.DirectParent || '',
                         ReqDate: c.ReqDate,
                         SortString: c.SortString,
                         WareCtrl: c.WareCtrl,
@@ -9924,6 +9940,13 @@ DST: 22. 지티테크`;
                         const tdParent = document.createElement('td');
                         tdParent.textContent = c.ParentMat || '-';
                         tr.appendChild(tdParent);
+                    } else if (h === 'DirectParent') {
+                        // 완제품 바로 아래가 아니라 서브 조립품(ASSY) 안에 들어가는 부품일 때만 표시
+                        const tdDirect = document.createElement('td');
+                        const dp = c.DirectParent || '';
+                        tdDirect.textContent = dp && dp !== c.ParentMat ? dp : '-';
+                        if (dp && dp !== c.ParentMat) tdDirect.title = `이 부품은 ${dp} 조립품의 하위 부품입니다.`;
+                        tr.appendChild(tdDirect);
                     } else if (h === 'SalesDoc') {
                         const tdSalesDoc = document.createElement('td');
                         tdSalesDoc.textContent = c.SalesDoc || '-';
@@ -10340,7 +10363,8 @@ DST: 22. 지티테크`;
                 compUserVisibleHeaders.forEach(h => {
                     if (h === 'Month') rowObj['생산월'] = c.Month || '';
                     else if (h === 'Model') rowObj['기종'] = c.Model || '';
-                    else if (h === 'ParentMat') rowObj['완제품 품번 (Parent Mat.)'] = c.ParentMat || '';
+                    else if (h === 'ParentMat') rowObj['완제품 품번 (Material)'] = c.ParentMat || '';
+                    else if (h === 'DirectParent') rowObj['상위 조립품 (Parent Mat.)'] = (c.DirectParent && c.DirectParent !== c.ParentMat) ? c.DirectParent : '';
                     else if (h === 'SalesDoc') rowObj['Sales Doc'] = c.SalesDoc || '';
                     else if (h === 'Serial') rowObj['시리얼번호'] = c.Serial || '';
                     else if (h === 'Component') rowObj['가공품 품번 (Component)'] = c.Component || '';
