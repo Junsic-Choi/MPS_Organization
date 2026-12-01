@@ -9,7 +9,10 @@
   },
   "pkg": {
     "assets": [
-      "dashboard.html"
+      "dashboard.html",
+      "dashboard.js",
+      "dashboard.css",
+      "match_key.js"
     ],
     "targets": [
       "node18-win-x64"

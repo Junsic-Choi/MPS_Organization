@@ -9,7 +9,13 @@ const PORT = 8895;
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
-app.use(express.static(__dirname));
+// [보안] 화면에 필요한 파일만 공개 (SAP 원본, MPS 엑셀, 설정 파일, 서버 소스 차단)
+app.use((req, res, next) => {
+    if (req.path === '/' || req.path === '/shopfloor' || req.path.startsWith('/api/')) return next();
+    if (/^\/(mc_shopfloor\.html|xlsx\.full\.min\.js)$/i.test(req.path)) return next();
+    return res.status(404).send('Not found');
+});
+app.use(express.static(__dirname, { index: false, dotfiles: 'deny' }));
 
 const DATA_FILE = path.join(__dirname, 'shopfloor_data.json');
 
@@ -1347,47 +1353,49 @@ app.get('/api/shopfloor/export-excel', (req, res) => {
 // SAP ERP 자동 동기화 API
 const { runSapSync, getSyncStatus } = require('./sap_automation/sync_engine');
 
+// SAP 동기화는 대시보드 서버(8890)의 엔진 하나로만 실행 (두 서버가 동시에 SAP를 조작하지 않도록 전달)
+const DASHBOARD_API = 'http://127.0.0.1:8890';
+function isLocalRequest(req) {
+    const ip = String(req.ip || req.socket?.remoteAddress || '').replace('::ffff:', '');
+    return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost';
+}
+
 app.post('/api/sync-sap', async (req, res) => {
+    if (!isLocalRequest(req)) {
+        return res.status(403).json({ success: false, error: 'SAP 동기화는 서버 PC에서만 실행할 수 있습니다.' });
+    }
     try {
-        const { startMonth, endMonth } = req.body || {};
-        const status = getSyncStatus();
-        if (status.running) {
-            return res.json({ success: true, message: '이미 SAP 동기화가 진행 중입니다.', status });
-        }
-        runSapSync({ startMonth, endMonth }).catch(e => {
-            console.error('[shopfloor/SAP Sync Error]:', e.message);
+        const r = await fetch(DASHBOARD_API + '/api/sync-sap', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(req.body || {})
         });
-        res.json({ success: true, message: 'SAP 동기화가 시작되었습니다.' });
+        res.status(r.status).json(await r.json());
     } catch (err) {
-        res.status(500).json({ success: false, error: err.message });
+        res.status(502).json({ success: false, error: 'MPS 대시보드 서버(8890)에 연결할 수 없습니다: ' + err.message });
     }
 });
 
-app.get('/api/sync-sap/status', (req, res) => {
+app.post('/api/sync-sap/cancel', async (req, res) => {
+    if (!isLocalRequest(req)) {
+        return res.status(403).json({ success: false, error: 'SAP 동기화 중단은 서버 PC에서만 할 수 있습니다.' });
+    }
     try {
-        const status = getSyncStatus();
-        const files = {};
-        ['sap_1840.mhtml', 'sap_1842.mhtml', 'sap_component_1840.mhtml', 'sap_component_1842.mhtml'].forEach(fn => {
-            const fp = path.join(__dirname, fn);
-            if (fs.existsSync(fp)) {
-                const stat = fs.statSync(fp);
-                files[fn] = {
-                    size: (stat.size / 1024 / 1024).toFixed(2) + ' MB',
-                    mtime: stat.mtime
-                };
-            } else {
-                files[fn] = null;
-            }
-        });
-        res.json({ success: true, ...status, files });
+        const r = await fetch(DASHBOARD_API + '/api/sync-sap/cancel', { method: 'POST' });
+        res.status(r.status).json(await r.json());
     } catch (err) {
-        res.status(500).json({ success: false, error: err.message });
+        res.status(502).json({ success: false, error: 'MPS 대시보드 서버(8890)에 연결할 수 없습니다: ' + err.message });
     }
 });
 
-// Heartbeat & Auto-shutdown (10 min idle)
-let lastHeartbeat = Date.now();
-let hasReceivedHeartbeat = false;
+app.get('/api/sync-sap/status', async (req, res) => {
+    try {
+        const r = await fetch(DASHBOARD_API + '/api/sync-sap/status');
+        res.status(r.status).json(await r.json());
+    } catch (err) {
+        res.status(502).json({ success: false, error: 'MPS 대시보드 서버(8890)에 연결할 수 없습니다: ' + err.message });
+    }
+});
 
 app.post('/api/heartbeat', (req, res) => {
     lastHeartbeat = Date.now();
@@ -1396,6 +1404,7 @@ app.post('/api/heartbeat', (req, res) => {
 });
 
 app.post('/api/shutdown', (req, res) => {
+    if (!isLocalRequest(req)) return res.status(403).json({ success: false, error: '서버 종료는 서버 PC에서만 가능합니다.' });
     console.log('[shopfloor] Shutdown requested.');
     res.json({ success: true });
     setTimeout(() => process.exit(0), 1000);

@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MPS 대시보드 사용법</title>
+<style>
+    :root {
+        --bg: #f5f7fb; --surface: #ffffff; --text: #0f172a; --muted: #5b6577; --line: #e2e8f0;
+        --accent: #2563eb; --accent-soft: #e8f0fe; --ok: #059669; --ok-soft: #e7f7f0; --warn: #b45309; --warn-soft: #fff4e0;
+        --code: #f1f5f9; --amber: #b45309; --amber-soft: #fef3c7; --green: #047857; --green-soft: #d1fae5;
+    }
+    @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+            --bg: #0b1220; --surface: #121a2b; --text: #e6ebf5; --muted: #9aa6bd; --line: #243049;
+            --accent: #7aa7ff; --accent-soft: #1a2846; --ok: #34d399; --ok-soft: #12302a; --warn: #fbbf24; --warn-soft: #34290f;
+            --code: #1b2438; --amber: #fbbf24; --amber-soft: #3a2c0c; --green: #34d399; --green-soft: #10302a;
+        }
+    }
+    :root[data-theme="dark"] {
+        --bg: #0b1220; --surface: #121a2b; --text: #e6ebf5; --muted: #9aa6bd; --line: #243049;
+        --accent: #7aa7ff; --accent-soft: #1a2846; --ok: #34d399; --ok-soft: #12302a; --warn: #fbbf24; --warn-soft: #34290f;
+        --code: #1b2438; --amber: #fbbf24; --amber-soft: #3a2c0c; --green: #34d399; --green-soft: #10302a;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: 'Pretendard', 'Noto Sans KR', 'Segoe UI', 'Malgun Gothic', sans-serif; line-height: 1.7; font-size: 15px; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 16px 64px; }
+    header h1 { margin: 0 0 4px; font-size: 1.6rem; letter-spacing: -0.02em; }
+    header p { margin: 0; color: var(--muted); }
+    nav { margin: 20px 0 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    nav a { font-size: 0.82rem; color: var(--accent); background: var(--accent-soft); padding: 4px 10px; border-radius: 999px; text-decoration: none; }
+    section { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; margin-top: 16px; scroll-margin-top: 12px; }
+    h2 { font-size: 1.15rem; margin: 0 0 12px; }
+    h3 { font-size: 0.98rem; margin: 18px 0 6px; }
+    .muted { color: var(--muted); }
+    ul, ol { padding-left: 1.25rem; margin: 6px 0; }
+    li { margin: 3px 0; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin: 8px 0; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    .btn { display: inline-block; padding: 0 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--code); font-weight: 600; font-size: 0.85em; white-space: nowrap; }
+    .kbd { background: var(--code); padding: 1px 6px; border-radius: 5px; font-size: 0.85em; font-family: 'Consolas', monospace; border: 1px solid var(--line); }
+    .note { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .warn { border-left: 3px solid var(--warn); background: var(--warn-soft); padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .ok { border-left: 3px solid var(--ok); background: var(--ok-soft); padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .steps { counter-reset: s; list-style: none; padding-left: 0; }
+    .steps li { counter-increment: s; position: relative; padding-left: 34px; margin: 8px 0; }
+    .steps li::before { content: counter(s); position: absolute; left: 0; top: 2px; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 0.8rem; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+    .flow { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 6px 0 4px; }
+    .flow .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+    .flow .card b { display: block; color: var(--accent); margin-bottom: 2px; }
+    .flow .card span { color: var(--muted); font-size: 0.88rem; }
+    .addr { font-family: 'Consolas', monospace; font-size: 1.05rem; font-weight: 700; color: var(--accent); }
+    .badge { display: inline-block; font-size: 0.78rem; font-weight: 700; padding: 1px 7px; border-radius: 5px; white-space: nowrap; }
+    .b-ok { background: var(--green-soft); color: var(--green); }
+    .b-est { background: var(--amber-soft); color: var(--amber); border: 1px dashed currentColor; }
+    footer { margin-top: 24px; color: var(--muted); font-size: 0.82rem; text-align: center; }
+    footer a { color: var(--muted); }
+    @media print {
+        body { background: #fff; font-size: 10.5pt; }
+        nav, .no-print { display: none; }
+        section { break-inside: avoid; border-color: #cbd5e1; }
+    }
+</style>
+</head>
+<body>
+<div class="wrap">
+    <header>
+        <h1>MPS 대시보드 사용법</h1>
+        <p>MPS 생산계획 · SAP 호기/오더 · 가공품 소요 · 설계변경을 한 화면에서 확인하는 방법</p>
+    </header>
+
+    <nav>
+        <a href="#start">접속하기</a>
+        <a href="#open">상태 줄</a>
+        <a href="#main">매칭 결과</a>
+        <a href="#detail">상세 팝업</a>
+        <a href="#summary">요약 대시보드</a>
+        <a href="#compare">MPS 버전 비교</a>
+        <a href="#component">가공품 소요</a>
+        <a href="#diff">설변 변동 분석</a>
+        <a href="#newparts">초도품 리스트</a>
+        <a href="#mail">설변 메일 읽기</a>
+        <a href="#faq">자주 묻는 질문</a>
+        <a href="#terms">용어</a>
+    </nav>
+
+    <section>
+        <h2>이 대시보드로 할 수 있는 것</h2>
+        <div class="flow">
+            <div class="card"><b>① 계획 보기</b><span>MPS 계획을 기종·월·생산처별로 정리해서 보기</span></div>
+            <div class="card"><b>② 호기 확인</b><span>계획 1대마다 SAP 호기·오더·S/O·고객사를 붙여서 보기</span></div>
+            <div class="card"><b>③ 부품 확인</b><span>그 호기에 들어가는 가공품·유니트·A급 부품 보기</span></div>
+            <div class="card"><b>④ 설변 확인</b><span>지난번 SAP 데이터 대비 부품이 바뀐 내역 보기</span></div>
+        </div>
+        <p class="muted" style="margin-top:10px">SAP 데이터 수집과 설변 메일 발송은 관리자가 합니다. 팀원은 화면을 열어 조회하고, 필요한 내용을 엑셀로 내려받아 쓰면 됩니다.</p>
+    </section>
+
+    <section id="start">
+        <h2>1. 접속하기</h2>
+        <p>사내망 PC의 크롬 또는 엣지 주소창에 아래 주소를 입력합니다. 즐겨찾기에 추가해 두면 편합니다.</p>
+        <p class="addr">http://10.33.56.86:8890</p>
+        <ul>
+            <li>설치할 프로그램은 없습니다. 브라우저만 있으면 됩니다.</li>
+            <li>다른 PC에서는 <b>조회 전용</b>입니다. SAP 동기화, 메일 발송, 설정 변경 버튼은 잠겨 있거나 눌러도 "관리자 권한이 필요합니다"라고 나옵니다. 정상입니다.</li>
+            <li>화면이 열리지 않으면 서버 PC가 꺼져 있을 수 있습니다. 관리자에게 알려 주세요.</li>
+        </ul>
+        <div class="note">화면이 이상하거나 예전 모습 그대로면 <span class="kbd">Ctrl</span> + <span class="kbd">F5</span>로 새로고침하세요. 대부분 이걸로 해결됩니다.</div>
+    </section>
+
+    <section id="open">
+        <h2>2. 화면 맨 위 상태 줄</h2>
+        <p>접속하면 <b>MPS 계획이 자동으로 분석</b>되어 결과 화면이 바로 열립니다. (처음엔 최신 계획, 이후엔 마지막에 본 계획)</p>
+        <ul>
+            <li><b>📡 SAP 데이터 ○/○ ○○:○○ 수집</b> — 화면의 호기·부품·CV Note 정보가 이 시각 기준입니다. (보통 전날 저녁)</li>
+            <li><b>계획 [MPS○○○○-○ ▼]</b> — 지금 보고 있는 MPS 계획. 목록에서 <b>다른 계획을 고르면 그 계획으로 다시 분석</b>합니다. 고른 계획은 다음에 열 때도 유지되고, 새 MPS가 등록되면 자동으로 최신 계획이 열립니다.</li>
+            <li><span class="btn">📝 CV Note 변경</span> — CV Note(특별 시방·설변)가 바뀐 호기 목록 (최근 7일 건수 표시)</li>
+            <li><span class="btn">🔄 설변/가공품 변동 분석</span> — 지난번 SAP 데이터 대비 부품 변동</li>
+        </ul>
+        <p class="muted">지난 MPS와 비교하려면 아래 <b>MPS 버전 비교</b>를 쓰세요. 파일 등록·SAP 동기화는 관리자 PC에서만 합니다.</p>
+    </section>
+
+    <section id="main">
+        <h2>3. 📊 생산 실적 매칭 결과</h2>
+        <p>계획을 1대씩 펼친 표입니다. 위쪽 숫자는 <b>총 매칭 수량</b>(계획 대수)과 <b>SAP 결합 정보</b>(호기가 붙은 대수)입니다.</p>
+        <h3>필터와 검색</h3>
+        <div class="table-scroll"><table>
+            <tr><th>항목</th><th>쓰는 법</th></tr>
+            <tr><td>생산처 (Site)</td><td>남산, 성주, 협력사 등 생산처별로 보기</td></tr>
+            <tr><td>구분 (TC/MC)</td><td>터닝센터 / 머시닝센터</td></tr>
+            <tr><td>대조립 직 (Shift)</td><td>조립 직별로 보기</td></tr>
+            <tr><td>기종분류 · 기종 · 월</td><td>원하는 기종이나 생산월만 보기</td></tr>
+            <tr><td>품명 검색</td><td>품번 일부를 입력 (예: <b>P1000</b>, <b>F0TP</b>)</td></tr>
+            <tr><td>미매칭(Unmapped)만 보기</td><td>기종 마스터에 연결되지 않은 계획만 보기</td></tr>
+        </table></div>
+        <h3>버튼</h3>
+        <ul>
+            <li><span class="btn">열 설정</span> — 표에 보일 열을 고릅니다. (내 PC에만 저장됨)</li>
+            <li><span class="btn">엑셀 내보내기</span> — 지금 필터된 결과를 엑셀로 받습니다.</li>
+            <li><span class="btn">📋 SALES DOC 복사</span> — 필터된 계획의 S/O 번호를 복사합니다. SAP 다중선택 창에 바로 붙여 넣을 수 있습니다.</li>
+            <li>열 머리글을 누르면 정렬됩니다. 표에는 최대 1,000줄까지 보이니, 많으면 필터로 좁히세요.</li>
+        </ul>
+    </section>
+
+    <section id="detail">
+        <h2>4. 호기 상세 팝업</h2>
+        <p>표의 줄을 <b>더블클릭</b>하면 그 호기의 상세 정보와 부품 소요(BOM)가 열립니다.</p>
+        <ul>
+            <li>위쪽: 기종, 품명, 오더번호, Sales Doc, 시리얼번호, 시작일, 초도품/양산품 구분</li>
+            <li>아래쪽 탭: 사내 가공품 / A급 유니트 / 전체 내역</li>
+            <li>표의 <span class="badge b-est">⭐ A급 n</span> 표시를 누르면 A급 유니트 탭이 바로 열립니다.</li>
+        </ul>
+        <h3>확정결합과 추정결합</h3>
+        <div class="table-scroll"><table>
+            <tr><th>표시</th><th>뜻</th></tr>
+            <tr><td><span class="badge b-ok">🔗 확정결합</span></td><td>MPS 계획 품번과 SAP 오더 품번이 같아서 확실하게 붙은 호기</td></tr>
+            <tr><td><span class="badge b-est">🔗 추정결합</span></td><td>MPS 계획 품번과 SAP 품번이 달라서, 같은 달·비슷한 기종의 SAP 오더를 붙인 호기. <b>기종과 품번은 실제 SAP 오더 기준</b>으로 보여 주고, 원래 계획은 팝업의 <b>"📝 MPS 계획 (SAP와 다름)"</b> 줄에 나옵니다.</td></tr>
+        </table></div>
+        <div class="warn">추정결합이 보이면 MPS 계획과 SAP 오더가 서로 다르다는 뜻입니다. 예: MPS 1월 계획은 P1000B인데 SAP 오더는 P1000MA. 어느 쪽이 맞는지는 담당자에게 확인하세요.</div>
+    </section>
+
+    <section id="summary">
+        <h2>5. 📈 요약 대시보드</h2>
+        <ul>
+            <li>기종별 · 월별 계획 대수 합계를 표로 봅니다.</li>
+            <li><b>기종 통합</b>: 세부 기종을 묶어서 기종분류별 합계로 봅니다.</li>
+            <li><b>월평균</b>: 기간 평균 대수를 함께 봅니다.</li>
+            <li><b>📦 기종 그룹 관리</b>: 자주 보는 기종을 묶어 그룹으로 저장합니다. (내 PC에만 저장됨)</li>
+            <li><b>Custom Pivot Table</b>: 행·열 기준을 골라 원하는 모양의 표를 만듭니다.</li>
+        </ul>
+    </section>
+
+    <section id="compare">
+        <h2>6. MPS 버전 비교</h2>
+        <ol class="steps">
+            <li><b>기준 계획 (파일 A)</b>와 <b>대비 계획 (파일 B)</b>를 고릅니다. (예: 지난달 MPS ↔ 이번 달 MPS)</li>
+            <li><span class="btn">비교 실행</span> → 기종·월별로 몇 대 늘고 줄었는지 보입니다.</li>
+            <li>숫자 칸을 더블클릭하면 <b>🔍 기종 계획 변동 상세 내역</b>이 열립니다.</li>
+            <li>다 봤으면 <span class="btn">비교 종료</span>.</li>
+        </ol>
+        <p class="muted">"공통 기간만 보기", "변동 내역만 보기"를 체크하면 비교할 부분만 남습니다.</p>
+    </section>
+
+    <section id="component">
+        <h2>7. 🔩 가공품 소요 현황</h2>
+        <p>매칭 결과에서 걸러 놓은 호기들에 들어가는 SAP 부품 목록입니다. 먼저 매칭 결과 탭에서 기종·월 등을 필터한 뒤 이 탭을 여세요.</p>
+        <div class="table-scroll"><table>
+            <tr><th>체크 항목</th><th>뜻</th></tr>
+            <tr><td>초도품(SQ)만 보기</td><td>SAP Sort String이 SQ인 부품</td></tr>
+            <tr><td>시스템 생산 이력X만 보기</td><td>그 생산월 전에 SAP 소요 기록이 한 번도 없던 부품 (처음 쓰이는 부품)</td></tr>
+            <tr><td>⭐ A급 유니트(PS/PZ)만 보기</td><td>창고관리자 PS/PZ 부품 (남산 자체 라인 오더 기준)</td></tr>
+            <tr><td>전체 부품</td><td>체크하지 않으면 사내 가공품만, 체크하면 구매품까지 모두</td></tr>
+            <tr><td>품번 기준 중복 제거</td><td>같은 품번을 한 줄로 합치고 수량을 더해서 표시</td></tr>
+        </table></div>
+        <h3>가공품 품명 필터 (검색)</h3>
+        <ol class="steps">
+            <li><span class="btn">가공품 품명 필터 ▼</span>를 열고 위쪽 검색창에 품번·품명을 입력합니다. (예: <b>slide cross</b> — 띄어 쓴 단어가 모두 들어간 것)</li>
+            <li><span class="btn">검색결과 선택</span>으로 한 번에 체크합니다. 다른 단어로 다시 검색해서 계속 추가할 수 있습니다.</li>
+        </ol>
+        <p class="muted">주요 열: 완제품 품번(기계 품번) · 상위 조립품(서브 조립품 안에 들어가는 경우) · 시리얼번호 · 구분. 줄을 더블클릭하면 그 호기의 상세 팝업이 열립니다.</p>
+    </section>
+
+    <section id="diff">
+        <h2>8. 🔄 설변/가공품 변동 분석</h2>
+        <p>맨 위 상태 줄의 <span class="btn">🔄 설변/가공품 변동 분석</span>을 누르면, <b>지난번 SAP 데이터와 최신 데이터를 비교</b>한 부품 변동이 나옵니다.</p>
+        <ol class="steps">
+            <li><b>비교 기준(과거)</b>과 <b>비교 대상(최신)</b>을 고릅니다. 이름의 날짜·시각은 SAP에서 데이터를 받은 시각입니다. 기본값은 "직전 데이터 ↔ 최신 데이터"입니다.</li>
+            <li>위쪽 카드(품번변경 · 신규 · 삭제 · 수량 · 미등록)를 누르면 그 유형만 걸러집니다.</li>
+            <li>플랜트(1840/1842), <b>MC/TC</b>, <b>자재 구분</b>(가공품/유니트/A급), 검색어로 더 좁힐 수 있습니다.</li>
+            <li><span class="btn">📥 변동 내역 엑셀 다운로드</span>로 받으면 첫 줄 <b>▼ 필터</b>로 엑셀에서 바로 거를 수 있습니다.</li>
+        </ol>
+        <div class="table-scroll"><table>
+            <tr><th>변동 유형</th><th>뜻</th></tr>
+            <tr><td>신규투입</td><td>같은 호기에 없던 부품이 새로 들어옴</td></tr>
+            <tr><td>삭제/제외</td><td>같은 호기에서 부품이 빠짐</td></tr>
+            <tr><td>품번변경 (A➔B)</td><td>같은 호기에서 부품 A가 B로 바뀜</td></tr>
+            <tr><td>수량변동</td><td>같은 부품의 소요 수량이 바뀜</td></tr>
+            <tr><td>📦 오더 유입/종료</td><td>새로 들어온 기계 / 생산이 끝난 기계. 설변이 아니라서 따로 요약됩니다.</td></tr>
+        </table></div>
+        <p class="muted">집계 대상: 가공품(MRP P04) · 유니트(MRP P03) · A급 유니트(창고 PS/PZ, 남산 자체 라인 / TC는 조달구분 F + 특별조달 30만).</p>
+    </section>
+
+    <section id="newparts">
+        <h2>9. 📒 P03/P04 초도품 리스트</h2>
+        <p>변동 분석 화면의 <span class="btn">📒 P03/P04 초도품 리스트</span>에서 엽니다. 유니트(P03)·가공품(P04) 중 <b>SAP 담당자(Inv.Manager)가 아직 등록되지 않은 품번</b>을 동기화할 때마다 모아 둔 목록입니다.</p>
+        <ul>
+            <li>상태: <b>미처리</b>(아직 담당자 없음) · <b>완료</b>(자재마스터 변경 끝) · <b>SAP 등록 확인</b>(SAP에 담당자가 생긴 것을 자동 확인)</li>
+            <li><span class="btn">📋 선택 품번 복사</span> / <span class="btn">📋 목록 전체 복사</span> — SAP 다중선택 창에 붙여 넣기용</li>
+            <li><span class="btn">📥 엑셀(미처리)</span> / <span class="btn">📥 엑셀(전체)</span>로 내려받기</li>
+            <li>"완료 표시"는 관리자만 할 수 있습니다.</li>
+        </ul>
+    </section>
+
+    <section id="mail">
+        <h2>10. 설변 메일 읽는 법</h2>
+        <p>평일 아침 07:00에 "전날 대비 설계변경" 메일이 옵니다. 관리자가 전날 저녁에 받아 둔 SAP 데이터 기준입니다. 새 데이터가 없는 날은 메일이 오지 않습니다.</p>
+        <ol class="steps">
+            <li><b>맨 위 요약표</b>: MC/TC × 가공품·유니트·A급별 건수. 내 담당 칸만 보면 됩니다.</li>
+            <li><b>본문</b>: [MC] 가공품 → 유니트 → A급, [TC] … 순서로 묶여 있고, 묶음 안은 신규투입 → 삭제/제외 → 품번변경 → 수량변동 순입니다.</li>
+            <li><b>첨부 엑셀</b>: 전체 내역이 들어 있습니다. 첫 줄의 <b>▼ 필터</b>로 MC/TC · 자재 구분 · 변동 유형을 골라 보세요. "오더 유입·종료" 시트에는 새로 들어오거나 끝난 기계가 있습니다.</li>
+        </ol>
+        <div class="note">본문은 중요한 순서로 최대 150건까지만 보입니다. 건수가 많은 날은 <b>첨부 엑셀</b>을 확인하세요. 같은 변동이 전에 보낸 메일에 있었으면 <b>[기발송]</b>이 붙습니다.</div>
+    </section>
+
+    <section id="faq">
+        <h2>11. 자주 묻는 질문</h2>
+        <div class="table-scroll"><table>
+            <tr><th style="width:36%">이럴 때</th><th>이렇게</th></tr>
+            <tr><td>화면이 예전 그대로이거나 깨져 보임</td><td><span class="kbd">Ctrl</span> + <span class="kbd">F5</span></td></tr>
+            <tr><td>주소를 넣어도 화면이 안 열림</td><td>서버 PC가 꺼져 있을 수 있습니다. 관리자에게 알려 주세요.</td></tr>
+            <tr><td>동기화·발송 버튼이 안 눌림, "관리자 권한 필요"</td><td>정상입니다. 팀원 PC는 조회 전용입니다.</td></tr>
+            <tr><td>호기·시리얼이 비어 있는 계획이 있음</td><td>SAP에 아직 오더가 없거나 다른 달로 잡혀 있는 계획입니다.</td></tr>
+            <tr><td>품번 옆에 "🔗 추정결합"</td><td>MPS 계획과 SAP 오더 품번이 다릅니다. 표시된 품번은 SAP 기준이고, 원래 계획은 상세 팝업에서 볼 수 있습니다.</td></tr>
+            <tr><td>최신 SAP 내용이 반영됐는지 궁금함</td><td>맨 위 상태 줄의 "📡 SAP 데이터 ○/○ ○○:○○ 수집" 시각을 확인하세요.</td></tr>
+            <tr><td>표에 1,000줄까지만 보임</td><td>필터로 좁히거나 엑셀 내보내기로 전체를 받으세요.</td></tr>
+            <tr><td>열 설정·기종 그룹이 다른 PC에서는 안 보임</td><td>내 PC 브라우저에만 저장되는 설정입니다.</td></tr>
+        </table></div>
+    </section>
+
+    <section id="terms">
+        <h2>12. 용어</h2>
+        <div class="table-scroll"><table>
+            <tr><th>1840 남산 / 1842 성주</th><td>SAP 플랜트 코드. 1840은 남산 자체 라인과 협력사 포함</td></tr>
+            <tr><th>MC / TC</th><td>머시닝센터 / 터닝센터</td></tr>
+            <tr><th>P04 / P03</th><td>MRP Controller 코드 — 가공품 / 유니트</td></tr>
+            <tr><th>A급 유니트</th><td>창고관리자 PS/PZ 부품</td></tr>
+            <tr><th>S/O (Sales Doc)</th><td>판매오더 번호. 기계 1대당 1개</td></tr>
+            <tr><th>호기 (Serial)</th><td>기계 시리얼번호 (예: ML0322-000030)</td></tr>
+            <tr><th>초도품 (SQ)</th><td>처음 생산하는 부품·기종</td></tr>
+        </table></div>
+    </section>
+
+    <footer>
+        문의: MPS 대시보드 관리자 · <a href="admin_guide.html">관리자용 운영 가이드</a>
+    </footer>
+</div>
+</body>
+</html>

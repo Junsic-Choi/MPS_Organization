@@ -1938,13 +1938,48 @@
             }
         }
 
+        // SAP 동기화 중단 버튼 (수집 중에만 표시, 서버 PC에서만 동작)
+        function setSapCancelBtn(btn, show) {
+            let c = document.getElementById('sap-erp-cancel-btn');
+            if (show && !c && btn && btn.parentNode) {
+                c = document.createElement('button');
+                c.id = 'sap-erp-cancel-btn';
+                c.type = 'button';
+                c.textContent = '⏹ 중단';
+                c.title = '진행 중인 SAP 동기화를 중단합니다 (기존 데이터 유지)';
+                c.style.cssText = 'margin-left:6px; padding:0.35rem 0.7rem; border-radius:8px; border:1px solid #fca5a5; background:#fef2f2; color:#b91c1c; font-weight:700; font-size:0.8rem; cursor:pointer;';
+                c.onclick = cancelSapErpSync;
+                btn.parentNode.insertBefore(c, btn.nextSibling);
+            }
+            if (c) c.style.display = show ? 'inline-flex' : 'none';
+        }
+
+        async function cancelSapErpSync() {
+            if (!confirm('진행 중인 SAP 동기화를 중단할까요?\n\n- 실행 중인 SAP 조회를 멈추고 동기화용 SAP 세션을 닫습니다.\n- 지금까지 수집한 결과는 버리고, 기존 데이터를 그대로 유지합니다.')) return;
+            const c = document.getElementById('sap-erp-cancel-btn');
+            if (c) { c.disabled = true; c.textContent = '⏳ 중단 중...'; }
+            try {
+                const res = await fetch('/api/sync-sap/cancel', { method: 'POST' });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert('중단 요청 실패: ' + (data.error || data.message || ''));
+                    if (c) { c.disabled = false; c.textContent = '⏹ 중단'; }
+                    return;
+                }
+                showToast(data.message);
+            } catch (e) {
+                alert('서버 통신 오류: ' + e.message);
+                if (c) { c.disabled = false; c.textContent = '⏹ 중단'; }
+            }
+        }
+
         async function syncSapErpDirectly() {
             const btn = document.getElementById('sap-erp-direct-sync-btn');
             const confirmMsg = 
                 "SAP ERP 최신 소요 결합 데이터를 지금 즉시 자동으로 수집하시겠습니까?\n\n" +
                 "■ 원스톱 수집 파이프라인:\n" +
-                " 1. 남산+(1840) 생산계획 데이터 수집 (ZPPM6680)\n" +
-                " 2. 남산+(1840) 가공품 소요량 데이터 수집 (ZPPR6470)\n" +
+                " 1. 남산(1840) 생산계획 데이터 수집 (ZPPM6680)\n" +
+                " 2. 남산(1840) 가공품 소요량 데이터 수집 (ZPPR6470)\n" +
                 " 3. 성주(1842) 생산계획 데이터 수집 (ZPPM6680)\n" +
                 " 4. 성주(1842) 가공품 소요량 데이터 수집 (ZPPR6470)\n\n" +
                 "※ 중요: SAP Logon이 켜져 있고 시스템에 로그인된 상태여야 합니다.";
@@ -1965,6 +2000,7 @@
                 const data = await res.json();
                 if (data.success) {
                     showToast('SAP 동기화가 시작되었습니다. 완료 후 자동으로 반영됩니다.');
+                    setSapCancelBtn(btn, true);
                     const timer = setInterval(async () => {
                         try {
                             const sRes = await fetch('/api/sync-sap/status');
@@ -1973,11 +2009,16 @@
                                 if (btn) btn.textContent = `⏳ [${sData.currentStep}/4] 수집 중...`;
                             } else {
                                 clearInterval(timer);
+                                setSapCancelBtn(btn, false);
+                                const cb = document.getElementById('sap-erp-cancel-btn');
+                                if (cb) { cb.disabled = false; cb.textContent = '⏹ 중단'; }
                                 if (btn) {
                                     btn.textContent = '🔄 SAP ERP 최신 수집';
                                     btn.disabled = false;
                                 }
-                                if (sData.error) {
+                                if (sData.cancelled) {
+                                    showToast('⏹ SAP 동기화를 중단했습니다. 기존 데이터는 그대로 유지됩니다.');
+                                } else if (sData.error) {
                                     alert('❌ SAP 동기화 오류: ' + sData.error);
                                 } else {
                                     alert('✅ SAP 최신 데이터(4개 파일) 수집이 완료되었습니다!\n계획 데이터를 새로고침합니다.');
@@ -1986,6 +2027,7 @@
                             }
                         } catch (e) {
                             clearInterval(timer);
+                            setSapCancelBtn(btn, false);
                             if (btn) {
                                 btn.textContent = '🔄 SAP ERP 최신 수집';
                                 btn.disabled = false;
