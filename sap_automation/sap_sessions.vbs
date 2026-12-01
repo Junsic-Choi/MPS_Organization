@@ -16,6 +16,14 @@ If application.Children.Count = 0 Then
     WScript.Quit 3
 End If
 Set connection = application.Children(0)
+' Use the first connection that has session windows (a logged-off connection can remain as an empty con[0])
+Dim connIdx_
+For connIdx_ = 0 To application.Children.Count - 1
+    If application.Children.ElementAt(connIdx_).Children.Count > 0 Then
+        Set connection = application.Children.ElementAt(connIdx_)
+        Exit For
+    End If
+Next
 If connection.Children.Count = 0 Then
     WScript.Echo "ERROR_NO_SESSION: No open SAP session window found."
     WScript.Quit 4

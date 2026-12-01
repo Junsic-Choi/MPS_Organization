@@ -11,6 +11,7 @@
 // =====================================================================================
 const fs = require("fs");
 const path = require("path");
+const { resolveSapPath, readSapText } = require("./sap_files");
 
 const WORKSPACE_DIR = path.resolve(__dirname, "..");
 // .sap_cache(재생성 가능한 캐시)와 분리해 보관: 지우면 과거 이력이 사라짐
@@ -79,7 +80,7 @@ function fileSignature(filePath) {
 
 // ZPPR6470 부품 소요 MHTML (Component / Prod.Month 열)
 function ingestComponentMhtml(filePath) {
-    let content = fs.readFileSync(filePath, "utf8");
+    let content = readSapText(filePath) || "";
     if (/Content-Transfer-Encoding:\s*quoted-printable/i.test(content.slice(0, 3000))) {
         content = content.replace(/=\r?\n/g, "").replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
     }
@@ -121,8 +122,10 @@ function ingestDiffCache(filePath) {
 }
 
 function ingestFile(filePath, kind) {
-    if (!registry || !fs.existsSync(filePath)) return null;
-    const sig = fileSignature(filePath);
+    if (!registry) return null;
+    const real = kind === "diffcache" ? (fs.existsSync(filePath) ? filePath : null) : resolveSapPath(filePath);
+    if (!real) return null;
+    const sig = fileSignature(real);
     const rel = path.relative(WORKSPACE_DIR, filePath);
     if (sig && registry.ingested[rel] === sig) return null; // 이미 반영된 동일 파일
     const res = kind === "diffcache" ? ingestDiffCache(filePath) : ingestComponentMhtml(filePath);
@@ -132,10 +135,13 @@ function ingestFile(filePath, kind) {
 
 function listSeedSources() {
     const out = [];
-    const add = (p, kind = "mhtml") => { if (fs.existsSync(p)) out.push({ p, kind }); };
-    // 구 SAP 부품 소요 파일 (단일 파일 시절)
-    add(path.join(WORKSPACE_DIR, "sap_component.mhtml"));
-    add(path.join(WORKSPACE_DIR, "component.MHTML"));
+    const add = (p, kind = "mhtml") => {
+        const real = kind === "mhtml" ? resolveSapPath(p) : (fs.existsSync(p) ? p : null);
+        if (real) out.push({ p: real.endsWith(".gz") ? real.slice(0, -3) : real, kind });
+    };
+    // 구 SAP 부품 소요 파일 (단일 파일 시절, 26.06~): sap_cache/history_sources 에 보관
+    add(path.join(WORKSPACE_DIR, "sap_cache", "history_sources", "sap_component.mhtml"));
+    add(path.join(WORKSPACE_DIR, "sap_cache", "history_sources", "component.MHTML"));
     // 동기화 스냅샷
     const hist = path.join(WORKSPACE_DIR, "sap_history");
     if (fs.existsSync(hist)) {

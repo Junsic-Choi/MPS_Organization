@@ -94,9 +94,17 @@ function Close-ExportWorkbook([string]$path, [int64]$hwnd) {
     return $false
 }
 
-function Invoke-Pass {
+$seenCount = @{}
+function Invoke-Pass([bool]$final = $false) {
+    # While SAP is handing an export to Excel (sync_engine writes export.busy), never touch Excel:
+    # COM calls into Excel at that moment can leave SAP GUI waiting on Excel (export timeout).
+    if (-not $final -and $TmpDir -and (Test-Path -LiteralPath (Join-Path $TmpDir 'export.busy'))) { return }
     foreach ($w in (Get-ExcelWindows | Where-Object { $_.Class -eq 'XLMAIN' -and $_.Title -match '^(export_\S+?)(\.MHTML)?\s+-\s+Excel' })) {
         $name = $Matches[1]
+        # Close only after the window was seen on two consecutive passes (Excel finished opening it)
+        $k = [string]$w.Hwnd
+        $seenCount[$k] = 1 + [int]$seenCount[$k]
+        if (-not $final -and $seenCount[$k] -lt 2) { continue }
         if ($name -notmatch '\.MHTML$') { $name = "$name.MHTML" }
         $path = Join-Path $ExportDir $name
         if (-not (Test-Path -LiteralPath $path)) { continue }
@@ -119,9 +127,9 @@ while ($true) {
     Start-Sleep -Milliseconds 1500
 }
 
-# Final pass: give Excel a moment to finish any last open, then close again
-Start-Sleep -Seconds 2
-Invoke-Pass
+# Final pass: give Excel a moment to finish any last open, then close again (busy flag ignored: sync is done)
+Start-Sleep -Seconds 3
+Invoke-Pass $true
 
 # Quit empty Excel instances that SAP started during this sync (no workbook windows left)
 $wins = @(Get-ExcelWindows)

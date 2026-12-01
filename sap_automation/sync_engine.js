@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { execSync, spawn } = require("child_process");
+const { slimSapExportFile } = require("./sap_files");
 
 // =====================================================================================
 // SAP ERP 원클릭 동기화 엔진 (ZPPM6680 생산계획 + ZPPR6470 가공품/A급 유니트 소요량)
@@ -33,7 +34,7 @@ const WATCH_DIRS = [
 const SYNC_STATE_PATH = path.join(WORKSPACE_DIR, "sap_cache", "last_sync_state.json");
 const PREF_PATH = path.join(WORKSPACE_DIR, "preferences.json");
 
-const DEFAULT_PARALLEL_SESSIONS = 3;      // 사용할 SAP 세션 수 (기존 세션 1 + 추가 2)
+const DEFAULT_PARALLEL_SESSIONS = 3;      // 동기화 전용으로 새로 여는 SAP 세션 수 (기존 작업 세션은 사용 안 함)
 const MAX_PARALLEL_SESSIONS = 4;
 // A급 유니트 조회 1회 최대 오더 수 (SAP 메모리 덤프 방지)
 // 남산 자체 라인 오더는 오더당 A급 품목이 많아(약 30행/오더) 500건 조회 시 메모리 덤프가 발생하고
@@ -129,6 +130,39 @@ function getSyncStatus() {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // -------------------------------------------------------------------------------------
+// 사용자 중단 (동기화 중지 버튼)
+// - 실행 중인 SAP 조회/내보내기 VBS를 강제 종료하고, 남은 작업은 시작하지 않음
+// - 동기화 전용으로 연 SAP 세션은 finally에서 닫힘
+// - 수집 결과는 저장하지 않으므로 기존 SAP 데이터 4개 파일은 그대로 유지
+// -------------------------------------------------------------------------------------
+let cancelRequested = false;
+const activeSapChildren = new Set();
+
+function makeCancelError() {
+    const e = new Error("사용자가 동기화를 중단했습니다. (기존 데이터는 그대로 유지)");
+    e.cancelled = true;
+    e.fatal = true;
+    return e;
+}
+
+function killProcessTree(pid) {
+    if (!pid) return;
+    try { execSync(`taskkill /PID ${pid} /T /F`, { stdio: "ignore" }); } catch (e) {}
+}
+
+function requestSyncCancel() {
+    if (!currentSyncState.running) return { ok: false, message: "진행 중인 동기화가 없습니다." };
+    if (cancelRequested) return { ok: true, message: "이미 중단 요청을 받았습니다. SAP 작업을 정리하는 중입니다." };
+    cancelRequested = true;
+    currentSyncState.cancelRequested = true;
+    currentSyncState.statusText = "⏹ 중단 요청됨 - SAP 작업 정리 중...";
+    const n = activeSapChildren.size;
+    for (const child of activeSapChildren) killProcessTree(child.pid);
+    console.warn(`[Sync] 사용자 중단 요청 → 실행 중인 SAP 작업 ${n}개 종료`);
+    return { ok: true, message: "동기화 중단을 요청했습니다. SAP 세션을 정리한 뒤 멈춥니다. (기존 데이터 유지)" };
+}
+
+// -------------------------------------------------------------------------------------
 // Excel / export file housekeeping
 // -------------------------------------------------------------------------------------
 function clearExcelResiliencyRegistry() {
@@ -160,8 +194,12 @@ function listExportFiles() {
     return found;
 }
 
-function runProcess(cmd, args, { env, timeoutMs = 30000, onLine } = {}) {
+function runProcess(cmd, args, { env, timeoutMs = 30000, onLine, cancellable = false } = {}) {
     return new Promise((resolve) => {
+        if (cancellable && cancelRequested) {
+            resolve({ code: -2, stdout: "", stderr: "CANCELLED", timedOut: false, cancelled: true });
+            return;
+        }
         let stdout = "";
         let stderr = "";
         let lineBuf = "";
@@ -172,6 +210,7 @@ function runProcess(cmd, args, { env, timeoutMs = 30000, onLine } = {}) {
             env: { ...process.env, ...(env || {}) },
             windowsHide: true
         });
+        if (cancellable) activeSapChildren.add(child);
         const timer = setTimeout(() => {
             timedOut = true;
             try { child.kill(); } catch (e) {}
@@ -194,8 +233,9 @@ function runProcess(cmd, args, { env, timeoutMs = 30000, onLine } = {}) {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            activeSapChildren.delete(child);
             if (onLine && lineBuf.trim()) onLine(lineBuf.trim());
-            resolve({ code, stdout, stderr, timedOut });
+            resolve({ code, stdout, stderr, timedOut, cancelled: cancellable && cancelRequested });
         };
         child.on("error", () => finish(-1));
         child.on("close", code => finish(code));
@@ -338,15 +378,32 @@ function mergeComponentExports(primaryFiles, appendFiles, targetPath) {
     let primaryRows = 0;
     let appendedRows = 0;
 
+    // 열 이름(같은 이름이 여러 개면 순번까지)으로 기준 파일의 열 위치를 찾는 표
+    const colKeys = (hdr) => { const seenName = {}; return hdr.map(h => { seenName[h] = (seenName[h] || 0) + 1; return h + "#" + seenName[h]; }); };
+    const templateKeys = colKeys(headerCells);
     const addFile = (filePath, isAppend) => {
         const content = filePath === files[0] ? templateContent : fs.readFileSync(filePath, "utf8");
         const trs = content.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+        if (trs.length === 0) return;
+        const fileKeys = colKeys(rowCells(trs[0]).map(c => c.toUpperCase()));
+        const sameLayout = fileKeys.length === templateKeys.length && fileKeys.every((k, i) => k === templateKeys[i]);
+        let remap = null;
+        if (!sameLayout) {
+            const pos = new Map(fileKeys.map((k, i) => [k, i]));
+            remap = templateKeys.map(k => (pos.has(k) ? pos.get(k) : -1));
+            console.warn(`[Sync] 병합: ${path.basename(filePath)} 열 구성이 달라 열 이름 기준으로 맞춤 (${fileKeys.length}열 → ${templateKeys.length}열)`);
+        }
         for (let i = 1; i < trs.length; i++) { // 0 = header row
-            const cells = rowCells(trs[i], keyCellCount);
+            let tr = trs[i];
+            if (remap) {
+                const all = rowCells(tr);
+                tr = "<tr>" + remap.map(j => "<td>" + (j === -1 ? "" : (all[j] || "")) + "</td>").join("") + "</tr>";
+            }
+            const cells = rowCells(tr, keyCellCount);
             const key = `${cells[iOrder] || ""}|${cells[iResv] || ""}|${cells[iItem] || ""}`;
             if (key !== "||" && seen.has(key)) continue;
             seen.add(key);
-            outRows.push(trs[i]);
+            outRows.push(tr);
             if (isAppend) appendedRows++; else primaryRows++;
         }
     };
@@ -375,13 +432,15 @@ function archiveCurrentSapSnapshot() {
         const snapshotDir = path.join(historyDir, tsId);
         fs.mkdirSync(snapshotDir, { recursive: true });
 
+        // 스냅샷은 gzip 압축본(.mhtml.gz)으로 보관 (부품 소요 파일이 100MB를 넘어 원본 보관 시 디스크 부담)
+        const { writeGzipCopy } = require("./sap_files");
         const stats = {};
         existing.forEach(f => {
             const src = path.join(WORKSPACE_DIR, f);
             const dst = path.join(snapshotDir, f);
-            fs.copyFileSync(src, dst);
+            writeGzipCopy(src, dst);
             const st = fs.statSync(src);
-            stats[f] = { size: st.size, mtime: st.mtime };
+            stats[f] = { size: st.size, mtime: st.mtime, compressed: true };
         });
 
         const meta = {
@@ -471,9 +530,10 @@ function mapVbsError(out, fallback) {
 // -------------------------------------------------------------------------------------
 // SAP session management
 // -------------------------------------------------------------------------------------
-async function openSapSessions(totalWanted) {
+// 동기화 전용 SAP 세션을 새로 엽니다 (사용자가 작업 중인 기존 세션은 건드리지 않음)
+async function openSapSessions(newSessionsWanted) {
     const script = path.join(__dirname, "sap_sessions.vbs");
-    const res = await runProcess("cscript", ["//Nologo", script, "open", String(Math.max(0, totalWanted - 1))], { timeoutMs: 60000 });
+    const res = await runProcess("cscript", ["//Nologo", script, "open", String(Math.max(0, newSessionsWanted))], { timeoutMs: 60000, cancellable: true });
     const out = res.stdout + " " + res.stderr;
     if (res.code !== 0) {
         if (FATAL_MARKERS.some(m => out.includes(m)) || out.includes("ERROR_NO_SESSION")) {
@@ -508,12 +568,15 @@ const withClipboardLock = createLock();
 const withExportLock = createLock();
 
 function makeJobError(job, phase, res) {
+    if (cancelRequested || res.cancelled) return makeCancelError();
     const out = (res.stdout + " " + res.stderr).trim();
     if (res.timedOut) {
         const err = new Error(phase === "export"
             ? `${job.label} 엑셀 내보내기가 ${EXPORT_TIMEOUT_MS / 60000}분 내에 끝나지 않았습니다. SAP 화면에 열린 팝업(예: 'Select Spreadsheet')을 닫은 뒤 다시 동기화해 주세요.`
             : `${job.label} SAP 조회가 ${QUERY_TIMEOUT_MS / 60000}분 내에 끝나지 않았습니다. SAP 화면 상태를 확인한 뒤 다시 동기화해 주세요.`);
         err.fatal = true; // SAP GUI가 멈춘 상태에서는 재시도해도 같은 세션에서 다시 멈춤
+        err.timedOut = true;
+        err.phase = phase;
         return err;
     }
     const err = new Error(mapVbsError(out, `${job.label} 실행 실패 (exit ${res.code})`));
@@ -523,6 +586,53 @@ function makeJobError(job, phase, res) {
 }
 
 // 작업 1건: ① SAP 조회(세션별 병렬) → ② 엑셀 내보내기(전체 세션 중 1개씩) → 결과 파일 경로 (0건이면 null)
+// CV Note 수집 사용 여부 (문제 시 false로 끄면 기존 동기화와 동일)
+const CVNOTE_ENABLED = true;
+
+function runJob(job, sesNum) {
+    return job.kind === "cvnote" ? runCvNoteJob(job, sesNum) : runSapExportJob(job, sesNum);
+}
+
+// CV Note 1묶음: S/O 목록을 클립보드로 넣고 ZPPM6860_1에서 한 건씩 읽음 → 결과 파일 경로
+async function runCvNoteJob(job, sesNum) {
+    const env = { CVNOTE_OUT: path.join(TMP_DIR, `${job.key}.tsv`), CVNOTE_PLANT: job.plant || "1840" };
+    if (sesNum !== null && sesNum !== undefined) env.SAP_SES = String(sesNum);
+    tryUnlink(env.CVNOTE_OUT);
+    const args = ["//Nologo", path.join(__dirname, "zppm6860_cvnote.vbs")];
+    // ZPPM6860_1은 조회가 느림(S/O 100건에 약 2분) + 1건씩 팝업 읽기(약 1초). 여유 있게 잡고, 끊겨도 읽은 만큼은 사용
+    const timeoutMs = 15 * 60 * 1000 + job.docs.length * 6000;
+    let runPromise;
+    await withClipboardLock(async () => {
+        setClipboardText(job.docs);
+        let markInputDone;
+        const inputDone = new Promise(r => { markInputDone = r; });
+        runPromise = runProcess("cscript", args, {
+            env, timeoutMs, cancellable: true,
+            onLine: line => {
+                if (line.includes("INPUT_DONE")) markInputDone();
+                const m = line.match(/PROGRESS:(\d+)/);
+                if (m) job.progress = Number(m[1]);
+            }
+        });
+        await Promise.race([inputDone, runPromise]);
+    });
+    const res = await runPromise;
+    if (res.code !== 0) {
+        // 시간 초과 등으로 끊겨도 25건마다 중간 저장된 결과가 있으면 그만큼은 반영
+        const partial = fs.existsSync(env.CVNOTE_OUT) ? fs.readFileSync(env.CVNOTE_OUT, "utf8").split(/\r?\n/).filter(l => l.trim()).length : 0;
+        if (partial > 0 && !cancelRequested) {
+            console.warn(`[Sync] ${job.label} 중간에 끊김 → 읽은 ${partial}건만 반영 (${res.timedOut ? "시간 초과" : "exit " + res.code})`);
+            return env.CVNOTE_OUT;
+        }
+        throw makeJobError(job, "query", res);
+    }
+    if ((res.stdout || "").includes("INFO_ZERO_ROWS")) return null;
+    if (!fs.existsSync(env.CVNOTE_OUT)) throw new Error(`${job.label} 결과 파일이 없습니다.`);
+    const n = Number(((res.stdout || "").match(/QUERY_DONE:(\d+)/) || [])[1] || 0);
+    console.log(`[Sync] ${job.label} → ${n}건 읽음 (ses[${sesNum}])`);
+    return env.CVNOTE_OUT;
+}
+
 async function runSapExportJob(job, sesNum) {
     const baseEnv = {};
     if (sesNum !== null && sesNum !== undefined) baseEnv.SAP_SES = String(sesNum);
@@ -539,12 +649,13 @@ async function runSapExportJob(job, sesNum) {
             queryPromise = runProcess("cscript", queryArgs, {
                 env: baseEnv,
                 timeoutMs: QUERY_TIMEOUT_MS,
+                cancellable: true,
                 onLine: line => { if (line.includes("INPUT_DONE")) markInputDone(); }
             });
             await Promise.race([inputDone, queryPromise]);
         });
     } else {
-        queryPromise = runProcess("cscript", queryArgs, { env: baseEnv, timeoutMs: QUERY_TIMEOUT_MS });
+        queryPromise = runProcess("cscript", queryArgs, { env: baseEnv, timeoutMs: QUERY_TIMEOUT_MS, cancellable: true });
     }
     const qRes = await queryPromise;
     if (qRes.code !== 0) throw makeJobError(job, "query", qRes);
@@ -554,11 +665,39 @@ async function runSapExportJob(job, sesNum) {
 
     // ② 내보내기 (직렬)
     return withExportLock(async () => {
+        markExportBusy(true);
+        try {
+            return await runExportPhase(job, sesNum, baseEnv, rowCount);
+        } finally {
+            markExportBusy(false);
+        }
+    });
+}
+
+// SAP가 엑셀(XXL)로 파일을 넘기는 동안에는 자동 닫기(excel_export_closer.ps1)가 Excel을 건드리지 않도록
+// 표시 파일을 둠. 내보내기가 끝난 뒤에도 Excel이 파일을 받는 시간을 위해 15초 더 유지
+const EXPORT_BUSY_FLAG = path.join(TMP_DIR, "export.busy");
+let exportBusyTimer = null;
+function markExportBusy(busy) {
+    try {
+        if (exportBusyTimer) { clearTimeout(exportBusyTimer); exportBusyTimer = null; }
+        if (busy) {
+            if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
+            fs.writeFileSync(EXPORT_BUSY_FLAG, new Date().toISOString());
+        } else {
+            exportBusyTimer = setTimeout(() => tryUnlink(EXPORT_BUSY_FLAG), 15000);
+        }
+    } catch (e) {}
+}
+
+async function runExportPhase(job, sesNum, baseEnv, rowCount) {
+    {
         const exportFile = `export_${job.key}_${Date.now()}.MHTML`;
         const exportPath = path.join(SAP_GUI_DIR, exportFile);
         const xRes = await runProcess("cscript", ["//Nologo", path.join(__dirname, "export_grid.vbs")], {
             env: { ...baseEnv, SAP_EXPORT_DIR: SAP_GUI_DIR, SAP_EXPORT_FILE: exportFile, SAP_GRID_ID: GRID_IDS[job.vbs] },
-            timeoutMs: EXPORT_TIMEOUT_MS
+            timeoutMs: EXPORT_TIMEOUT_MS,
+            cancellable: true
         });
         if (xRes.code !== 0) throw makeJobError(job, "export", xRes);
 
@@ -567,6 +706,7 @@ async function runSapExportJob(job, sesNum) {
         let lastSize = -1;
         let foundPath = null;
         while (Date.now() < deadline) {
+            if (cancelRequested) throw makeCancelError();
             let candidate = fs.existsSync(exportPath) ? exportPath : null;
             if (!candidate) {
                 for (const dir of WATCH_DIRS) {
@@ -601,10 +741,42 @@ async function runSapExportJob(job, sesNum) {
         // 주의: export 파일은 여기서 지우지 않음. SAP가 넘긴 파일을 Excel이 아직 여는 중에 삭제하면
         // Excel이 "파일을 찾을 수 없습니다" 모달을 띄우고, 다음 내보내기에서 SAP GUI가 그 Excel을 기다리며 멈춤.
         // → 모든 작업이 끝난 뒤 finalExcelCleanup()에서 경로 기준으로 닫고 삭제
+        // 서식 제거 + (부품 소요는) 필요한 열만 남김 → 저장 용량·서버 읽기 시간 절감. 실패하면 원본 그대로 사용
+        const slim = slimSapExportFile(tmpPath, job.vbs === "zppr6470.vbs" ? "component" : "plan");
         const sizeMb = (fs.statSync(tmpPath).size / 1024 / 1024).toFixed(2);
-        console.log(`[Sync] ${job.label} → ${rowCount.toLocaleString()}행, ${sizeMb} MB (ses[${sesNum}])`);
+        const slimText = slim ? `, 슬림화 ${(slim.before / 1024 / 1024).toFixed(1)}→${sizeMb} MB · 열 ${slim.colsBefore}→${slim.cols}` : `, ${sizeMb} MB (슬림화 안 함)`;
+        console.log(`[Sync] ${job.label} → ${rowCount.toLocaleString()}행${slimText} (ses[${sesNum}])`);
         return tmpPath;
-    });
+    }
+}
+
+// A급 유니트 조회가 끝내 실패한 오더는 직전 데이터(현재 sap_component_1840)에서 해당 오더의 A급 행을 가져와
+// 빈 채로 교체되지 않게 함 (빠지면 변동 분석에서 가짜 '삭제'가 수천 건 잡힘)
+function buildUnitAFallbackFile(prevFilePath, salesDocs, outPath) {
+    const { readSapText } = require("./sap_files");
+    const content = readSapText(prevFilePath);
+    if (!content) return null;
+    const docSet = new Set(salesDocs.map(String));
+    const trs = content.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+    if (trs.length < 2) return null;
+    const header = rowCells(trs[0]).map(c => c.toUpperCase());
+    const iSO = header.indexOf("S/O ORDER");
+    const iWare = header.indexOf("WAREHOUSE CONTROLLER");
+    if (iSO === -1 || iWare === -1) return null;
+    const need = Math.max(iSO, iWare) + 1;
+    const keep = [];
+    for (let i = 1; i < trs.length; i++) {
+        const cells = rowCells(trs[i], need);
+        const ware = (cells[iWare] || "").trim();
+        if ((ware === "PS" || ware === "PZ") && docSet.has((cells[iSO] || "").trim())) keep.push(trs[i]);
+    }
+    if (keep.length === 0) return null;
+    const firstTrStart = content.search(/<tr[^>]*>/i);
+    const firstTrEnd = content.indexOf("</tr>", firstTrStart);
+    const tableEnd = content.lastIndexOf("</table>");
+    fs.writeFileSync(outPath, content.slice(0, firstTrEnd + 5) + "\r\n" + keep.join("\r\n") + "\r\n" + content.slice(tableEnd), "utf8");
+    slimSapExportFile(outPath, "component");
+    return { file: outPath, rows: keep.length };
 }
 
 // -------------------------------------------------------------------------------------
@@ -616,7 +788,7 @@ const CARD_BY_GROUP = {
     plan1842: "sap-card-1842",
     comp1842: "sap-card-comp-1842"
 };
-const STEP_BY_GROUP = { plan1840: 1, comp1840: 2, plan1842: 3, comp1842: 4 };
+const STEP_BY_GROUP = { plan1840: 1, comp1840: 2, cvnote: 2, plan1842: 3, comp1842: 4 };
 
 async function runSapSync(options = {}) {
     if (currentSyncState.running) {
@@ -629,6 +801,7 @@ async function runSapSync(options = {}) {
     const onProgress = options.onProgress || (() => {});
     const parallelWanted = getParallelSetting(options);
 
+    cancelRequested = false;
     currentSyncState = {
         running: true,
         currentStep: 1,
@@ -662,10 +835,17 @@ async function runSapSync(options = {}) {
         // --- SAP 세션 준비 (병렬) ---
         currentSyncState.statusText = `SAP 세션 준비 중 (병렬 ${parallelWanted}개)...`;
         onProgress(currentSyncState);
+        // 사용자가 SAP에서 작업 중인 화면(기존 세션)을 보호하기 위해 동기화 전용 세션을 새로 열어 사용.
+        // 새 세션을 하나도 열 수 없을 때(세션 한도 등)만 기존 첫 번째 세션을 사용
         const sesInfo = await openSapSessions(parallelWanted);
         ownSessions = sesInfo.created;
-        const sessions = [sesInfo.main !== null ? sesInfo.main : null, ...ownSessions];
+        if (cancelRequested) throw makeCancelError();
+        const sessions = ownSessions.length > 0 ? [...ownSessions] : [sesInfo.main !== null ? sesInfo.main : null];
+        if (ownSessions.length === 0) {
+            console.warn("[Sync] 새 SAP 세션을 열 수 없어 기존 세션을 사용합니다. (작업 중인 SAP 화면이 바뀔 수 있음)");
+        }
         currentSyncState.results.parallelSessions = sessions.length;
+        currentSyncState.results.usedExistingSession = ownSessions.length === 0;
         console.log(`[Sync] Using SAP sessions: ${sessions.map(s => `ses[${s}]`).join(", ")}`);
 
         // --- 작업 큐 / 스케줄러 ---
@@ -676,6 +856,10 @@ async function runSapSync(options = {}) {
         let doneWeight = 0;
         let plannedWeight = 1 + 0.3 + 4 + 2 + 1; // 초기 추정치 (계획 확정 후 재계산)
         let aborted = null;
+        const failedUnitADocs = [];   // 재시도까지 실패한 A급 묶음의 오더 (직전 데이터로 대체)
+        let cvNoteDocs = null;        // CV Note를 요청한 S/O 목록 (이 목록에 있는 S/O만 저장)
+        const stuckSessions = [];     // 응답이 없어 제외한 SAP 세션
+        let activeWorkers = sessions.length;
         let waiters = [];
         const notify = () => { const ws = waiters; waiters = []; ws.forEach(w => w()); };
 
@@ -697,7 +881,7 @@ async function runSapSync(options = {}) {
 
         const nextJob = async () => {
             while (true) {
-                if (aborted) return null;
+                if (aborted || cancelRequested) return null;
                 if (queue.length > 0) {
                     // 꺼내는 즉시 실행 중으로 표시해야 다른 워커가 "할 일 없음"으로 오판해 종료하지 않음
                     const job = queue.shift();
@@ -718,7 +902,7 @@ async function runSapSync(options = {}) {
                 try {
                     let out;
                     try {
-                        out = await runSapExportJob(job, sesNum);
+                        out = await runJob(job, sesNum);
                     } catch (e1) {
                         // SAP 메모리 덤프: 오더 목록을 절반으로 나눠 다시 큐에 넣음 (현재 작업은 성공 처리)
                         if (e1.sapMemory && job.docs && job.docs.length >= MIN_SPLIT_BATCH * 2) {
@@ -737,30 +921,59 @@ async function runSapSync(options = {}) {
                         }
                         if (e1.fatal) throw e1;
                         console.warn(`[Sync] ${job.label} 1차 실패 → 재시도: ${e1.message}`);
-                        out = await runSapExportJob(job, sesNum);
+                        out = await runJob(job, sesNum);
                     }
                     results[job.key] = out;
                     console.log(`[Sync] ✔ ${job.label} (${((Date.now() - jt) / 1000).toFixed(0)}s, ses[${sesNum}])`);
                     if (job.onDone) job.onDone(out);
                 } catch (err) {
-                    if (job.optional) {
-                        warnings.push(`${job.label}: ${err.message}`);
-                        console.warn(`[Sync] ✖ ${job.label} 건너뜀: ${err.message}`);
+                    // 시간 초과로 멈춘 SAP 세션은 이후 작업에 쓰지 않음 (같은 세션에서 계속 멈추는 것 방지)
+                    const sessionStuck = !!err.timedOut && !cancelRequested;
+                    if (cancelRequested || err.cancelled) {
+                        if (!aborted) aborted = makeCancelError();
+                    } else if (job.optional && !job._retried) {
+                        // A급 유니트: 마지막에 다른 세션에서 한 번 더 시도
+                        console.warn(`[Sync] ${job.label} 실패 → 나중에 재시도: ${err.message}`);
+                        addJob({ ...job, _retried: true, priority: 5, label: `${job.label} [재시도]` });
+                        plannedWeight += job.weight || 1;
+                    } else if (job.optional) {
+                        warnings.push(`${job.label}: ${err.message} → 직전 데이터로 대체`);
+                        if (job.docs && String(job.key).startsWith("comp1840_unitA")) failedUnitADocs.push(...job.docs);
+                        console.warn(`[Sync] ✖ ${job.label} 재시도도 실패 → 직전 데이터로 대체: ${err.message}`);
+                    } else if (err.timedOut && !job._retried && sessions.length > 1 && activeWorkers > 1) {
+                        // 필수 작업(생산계획·사내 가공품)이 시간 초과로 멈추면 동기화 전체를 버리지 않고,
+                        // 멈춘 세션은 빼고 다른 세션에서 가장 먼저 한 번 더 시도 (11/26 사내 가공품 3/3 내보내기 멈춤으로 전체 실패)
+                        console.warn(`[Sync] ${job.label} 시간 초과 → 다른 세션에서 재시도: ${err.message}`);
+                        warnings.push(`${job.label}: 시간 초과로 다른 세션에서 재시도함`);
+                        addJob({ ...job, _retried: true, priority: 200, label: `${job.label} [재시도]` });
+                        plannedWeight += job.weight || 1;
                     } else if (!aborted) {
                         aborted = err;
                     }
+                    if (sessionStuck && sessions.length > 1 && activeWorkers > 1) {
+                        console.warn(`[Sync] ses[${sesNum}] 응답 없음 → 이 세션은 이번 동기화에서 제외`);
+                        stuckSessions.push(sesNum);
+                        running.delete(job);
+                        doneWeight += job.weight || 1;
+                        activeWorkers--;
+                        updateProgress();
+                        notify();
+                        return;
+                    }
                 } finally {
-                    running.delete(job);
-                    doneWeight += job.weight || 1;
-                    updateProgress();
-                    notify();
+                    if (running.has(job)) {
+                        running.delete(job);
+                        doneWeight += job.weight || 1;
+                        updateProgress();
+                        notify();
+                    }
                 }
             }
         };
 
         // 1840 생산계획 → 판매문서 추출 → 가공품(e) / 남산 A급 유니트 작업 생성
         addJob({
-            key: "plan1840", group: "plan1840", label: "남산+(1840) 생산계획(ZPPM6680)",
+            key: "plan1840", group: "plan1840", label: "남산(1840) 생산계획(ZPPM6680)",
             vbs: "zppm6680.vbs", args: ["1840", startMonth, endMonth], weight: 1, priority: 100,
             onDone: (file) => {
                 const docs = extractPlanSalesDocs(file);
@@ -779,7 +992,7 @@ async function runSapSync(options = {}) {
                 plannedWeight += 2 * aChunks.length - 2; // A급 배치 수 확정에 따른 추정치 보정
                 eChunks.forEach((chunk, i) => addJob({
                     key: `comp1840_e_${i}`, group: "comp1840",
-                    label: `남산+(1840) 사내 가공품(e) ${i + 1}/${eChunks.length} (${chunk.length}개 오더)`,
+                    label: `남산(1840) 사내 가공품(e) ${i + 1}/${eChunks.length} (${chunk.length}개 오더)`,
                     vbs: "zppr6470.vbs", args: ["1840", "e", "", "18", ""], docs: chunk,
                     weight: 4 / eChunks.length, priority: 60
                 }));
@@ -791,6 +1004,19 @@ async function runSapSync(options = {}) {
                 }));
                 currentSyncState.results.eChunks = eChunks.length;
                 currentSyncState.results.unitABatches = aChunks.length;
+
+                // CV Note(ZPPM6860_1): 남산 자체 라인 S/O. 1건당 약 1초라 세션 수만큼 나눠 병렬로 읽음 (실패해도 동기화는 계속)
+                if (CVNOTE_ENABLED && docs.namsan.length > 0) {
+                    const cvChunks = splitEvenly(docs.namsan, Math.max(100, Math.ceil(docs.namsan.length / sessions.length)));
+                    cvChunks.forEach((chunk, i) => addJob({
+                        key: `cvnote_${i}`, group: "cvnote", kind: "cvnote", plant: "1840",
+                        label: `남산 CV Note ${i + 1}/${cvChunks.length} (${chunk.length}개 S/O)`,
+                        docs: chunk, weight: chunk.length / 250, priority: 20, optional: true
+                    }));
+                    plannedWeight += docs.namsan.length / 250;
+                    currentSyncState.results.cvNoteBatches = (currentSyncState.results.cvNoteBatches || 0) + cvChunks.length;
+                    cvNoteDocs = (cvNoteDocs || []).concat(docs.namsan);
+                }
             }
         });
 
@@ -809,11 +1035,24 @@ async function runSapSync(options = {}) {
                     vbs: "zppr6470.vbs", args: ["1842", "F", "44", "18"], docs: docs.all,
                     weight: 1, priority: 40
                 });
+                // CV Note(ZPPM6860_1): 성주 S/O 전체. 남산 묶음과 같은 방식(실패해도 동기화는 계속)
+                if (CVNOTE_ENABLED) {
+                    const cvChunks = splitEvenly(docs.all, Math.max(100, Math.ceil(docs.all.length / sessions.length)));
+                    cvChunks.forEach((chunk, i) => addJob({
+                        key: `cvnote_1842_${i}`, group: "cvnote", kind: "cvnote", plant: "1842",
+                        label: `성주 CV Note ${i + 1}/${cvChunks.length} (${chunk.length}개 S/O)`,
+                        docs: chunk, weight: chunk.length / 250, priority: 19, optional: true
+                    }));
+                    plannedWeight += docs.all.length / 250;
+                    currentSyncState.results.cvNoteBatches = (currentSyncState.results.cvNoteBatches || 0) + cvChunks.length;
+                    cvNoteDocs = (cvNoteDocs || []).concat(docs.all);
+                }
             }
         });
 
         updateProgress();
         await Promise.all(sessions.map(s => worker(s)));
+        if (cancelRequested) throw makeCancelError();
         if (aborted) throw aborted;
 
         // --- 결과 병합 및 원자적 저장 ---
@@ -821,11 +1060,20 @@ async function runSapSync(options = {}) {
         currentSyncState.activeCards = [];
         onProgress(currentSyncState);
 
-        if (!results.plan1840) throw new Error("남산+(1840) 생산계획 결과가 없습니다.");
+        if (!results.plan1840) throw new Error("남산(1840) 생산계획 결과가 없습니다.");
         if (!results.plan1842) throw new Error("성주(1842) 생산계획 결과가 없습니다.");
 
         const eFiles = Object.keys(results).filter(k => k.startsWith("comp1840_e_")).sort().map(k => results[k]).filter(Boolean);
         const aFiles = Object.keys(results).filter(k => k.startsWith("comp1840_unitA_")).sort().map(k => results[k]).filter(Boolean);
+        if (failedUnitADocs.length > 0) {
+            const fb = buildUnitAFallbackFile(path.join(WORKSPACE_DIR, "sap_component_1840.mhtml"), failedUnitADocs, path.join(TMP_DIR, "unitA_fallback.mhtml"));
+            if (fb) {
+                aFiles.push(fb.file);
+                currentSyncState.results.unitAFallbackRows = fb.rows;
+                console.warn(`[Sync] A급 조회 실패 오더 ${failedUnitADocs.length}건 → 직전 데이터 ${fb.rows}행으로 대체`);
+            }
+        }
+        if (stuckSessions.length) currentSyncState.results.stuckSessions = stuckSessions;
 
         const staged = [];
         const stage = (src, finalName) => {
@@ -846,10 +1094,22 @@ async function runSapSync(options = {}) {
         stage(results.comp1842, "sap_component_1842.mhtml");
 
         // 수집이 모두 성공한 경우에만 이전 데이터를 스냅샷으로 보관 후 교체 (실패 시 중복 스냅샷 방지)
+        if (cancelRequested) throw makeCancelError();
         archiveCurrentSapSnapshot();
         for (const { src, dest } of staged) {
             fs.copyFileSync(src, dest);
         }
+        // CV Note 반영 (읽은 묶음만. 실패한 묶음의 S/O는 이전 내용 유지)
+        const cvFiles = Object.keys(results).filter(k => k.startsWith("cvnote_")).map(k => results[k]).filter(Boolean);
+        if (cvFiles.length > 0) {
+            try {
+                currentSyncState.results.cvNotes = require("./cv_notes").ingestCvNoteFiles(cvFiles, cvNoteDocs);
+            } catch (e) {
+                console.warn("[CvNotes] update failed:", e.message);
+                warnings.push(`CV Note 저장 실패: ${e.message}`);
+            }
+        }
+
         // 부품 생산 이력 대장에 새 소요 데이터 반영 (시스템 생산 이력X 판정용)
         try {
             require("./component_history").ingestComponentFiles(
@@ -866,7 +1126,7 @@ async function runSapSync(options = {}) {
         currentSyncState.activeCards = [];
         currentSyncState.statusText = warnings.length
             ? `✅ SAP 동기화 완료 (경고 ${warnings.length}건: ${warnings.join(" / ")})`
-            : "✅ SAP 최신 데이터 동기화 완료! (남산+/성주 4개 파일 갱신됨)";
+            : "✅ SAP 최신 데이터 동기화 완료! (남산/성주 4개 파일 갱신됨)";
         currentSyncState.finishedAt = new Date().toISOString();
         savePersistedSyncState();
         onProgress(currentSyncState);
@@ -876,8 +1136,12 @@ async function runSapSync(options = {}) {
 
     } catch (err) {
         console.error("[Sync Error]", err.message);
+        if (cancelRequested && !err.cancelled) err = makeCancelError();
         currentSyncState.error = err.message;
-        currentSyncState.statusText = "❌ 동기화 실패: " + err.message;
+        currentSyncState.cancelled = !!err.cancelled;
+        currentSyncState.statusText = err.cancelled
+            ? "⏹ 동기화를 중단했습니다. (기존 데이터 그대로 유지)"
+            : "❌ 동기화 실패: " + err.message;
         currentSyncState.activeCards = [];
         onProgress(currentSyncState);
         throw err;
@@ -889,12 +1153,68 @@ async function runSapSync(options = {}) {
             if (fs.existsSync(TMP_DIR)) fs.readdirSync(TMP_DIR).forEach(f => tryUnlink(path.join(TMP_DIR, f)));
         } catch (e) {}
         currentSyncState.running = false;
+        cancelRequested = false;
     }
 
     return currentSyncState;
 }
 
-if (require.main === module) {
+// CV Note만 따로 수집 (기준 데이터 만들기 / 수동 갱신용). 현재 생산계획(sap_1840)의 남산 자체 라인 S/O 대상
+// - 동기화 전용 SAP 세션을 새로 열 수 있을 때만 실행 (사용자가 쓰는 SAP 화면은 건드리지 않음)
+// - SAP 데이터 파일(생산계획/부품 소요)은 바꾸지 않고 sap_cache/cv_notes.json 만 갱신
+async function runCvNoteOnly(options = {}) {
+    if (currentSyncState.running) throw new Error("SAP 동기화가 진행 중입니다. 끝난 뒤 다시 실행해 주세요.");
+    const docs1840 = extractPlanSalesDocs(path.join(WORKSPACE_DIR, "sap_1840.mhtml")).namsan;
+    let docs1842 = [];
+    try { docs1842 = extractPlanSalesDocs(path.join(WORKSPACE_DIR, "sap_1842.mhtml")).all; } catch (e) {}
+    const docs = docs1840.concat(docs1842);
+    if (docs.length === 0) throw new Error("생산계획(sap_1840/1842)에서 S/O를 찾지 못했습니다.");
+    if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
+    const t0 = Date.now();
+    const sesInfo = await openSapSessions(getParallelSetting(options));
+    const own = sesInfo.created;
+    if (own.length === 0) {
+        throw new Error("새 SAP 세션을 열 수 없습니다. SAP 창을 몇 개 닫은 뒤 다시 실행해 주세요. (작업 중인 화면은 사용하지 않음)");
+    }
+    const files = [];
+    try {
+        // 세션마다 남산/성주 묶음을 차례로 처리 (조회 화면의 플랜트가 달라서 묶음을 플랜트별로 나눔)
+        const chunks = [
+            ...splitEvenly(docs1840, Math.max(1, Math.ceil(docs1840.length / own.length))).map(d => ({ plant: "1840", docs: d })),
+            ...(docs1842.length ? splitEvenly(docs1842, Math.max(1, Math.ceil(docs1842.length / own.length))).map(d => ({ plant: "1842", docs: d })) : [])
+        ].filter(c => c.docs.length);
+        console.log(`[CvNoteOnly] 남산 S/O ${docs1840.length}건 + 성주 S/O ${docs1842.length}건 → SAP 세션 ${own.length}개 (${own.map(x => "ses[" + x + "]").join(", ")})`);
+        const perSession = own.map(() => []);
+        chunks.forEach((c, i) => perSession[i % own.length].push({ ...c, i }));
+        const settled = await Promise.all(perSession.map(async (list, si) => {
+            const out = [];
+            for (const c of list) {
+                try {
+                    out.push({ status: "fulfilled", value: await runCvNoteJob({ key: `cvonly_${c.i}`, plant: c.plant, label: `CV Note ${c.plant} ${c.i + 1}/${chunks.length} (${c.docs.length}개 S/O)`, docs: c.docs }, own[si]) });
+                } catch (e) { out.push({ status: "rejected", reason: e }); }
+            }
+            return out;
+        }));
+        const results = settled.flat();
+        results.forEach((r, i) => {
+            if (r.status === "fulfilled" && r.value) files.push(r.value);
+            else if (r.status === "rejected") console.warn(`[CvNoteOnly] 묶음 ${i + 1} 실패: ${r.reason && r.reason.message}`);
+        });
+        const summary = files.length ? require("./cv_notes").ingestCvNoteFiles(files, docs) : null;
+        const sec = Math.round((Date.now() - t0) / 1000);
+        console.log(`[CvNoteOnly] 완료 ${Math.floor(sec / 60)}분 ${sec % 60}초 · 성공 묶음 ${files.length}/${chunks.length}`);
+        return { summary, batches: chunks.length, okBatches: files.length, elapsedSec: sec };
+    } finally {
+        try { await closeSapSessions(own); } catch (e) {}
+        files.forEach(p => tryUnlink(p));
+    }
+}
+
+if (require.main === module && process.argv.includes("--cvnote-only")) {
+    runCvNoteOnly({})
+        .then(r => { console.log(JSON.stringify(r)); process.exit(r.okBatches > 0 ? 0 : 1); })
+        .catch(err => { console.error("CV Note 수집 실패:", err.message); process.exit(1); });
+} else if (require.main === module) {
     const args = process.argv.slice(2);
     let startArg = null, endArg = null, parallelArg = null;
     for (let i = 0; i < args.length; i++) {
@@ -910,4 +1230,4 @@ if (require.main === module) {
         });
 }
 
-module.exports = { runSapSync, getSyncStatus, isNamsanVer, extractPlanSalesDocs, mergeComponentExports };
+module.exports = { runSapSync, runCvNoteOnly, getSyncStatus, requestSyncCancel, isNamsanVer, extractPlanSalesDocs, mergeComponentExports, buildUnitAFallbackFile };
