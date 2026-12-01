@@ -3237,6 +3237,8 @@ function buildNewMonthCvHtml(cand, rows, { isTest } = {}) {
 // options: { trigger: 'schedule'|'manual', preview, testToMe, force }
 // 월 1회 MC CV NOTE 메일 받는 사람: 본인(테스트 수신자) + 지정 추가 수신자 (팀 메일과 별개)
 const NEW_MONTH_EXTRA_TO = 'jimin.lee@dncompany.com';
+const NEW_MONTH_EXTRA_CC = 'yoongho@dncompany.com';
+// 대상은 1840 남산 자체 라인 MC만 (성주는 이 메일에 넣지 않음)
 
 // options: { trigger: 'schedule'|'manual', preview, months: ['1월'] (수동 지정), toMeOnly }
 async function sendNewMonthCvEmail(options = {}) {
@@ -3253,9 +3255,11 @@ async function sendNewMonthCvEmail(options = {}) {
     const me = String(cfg.testTo || '').trim();
     const extra = cv.newMonthExtraTo !== undefined ? String(cv.newMonthExtraTo || '').trim() : NEW_MONTH_EXTRA_TO;
     const to = options.toMeOnly ? me : [me, extra].filter(Boolean).join('; ');
+    const extraCc = cv.newMonthExtraCc !== undefined ? String(cv.newMonthExtraCc || '').trim() : NEW_MONTH_EXTRA_CC;
+    const cc = options.toMeOnly ? '' : extraCc;
     const monthText = cand.newMonths.join('·');
     const subject = cand.file ? `MPS ${monthText} 추가 CV NOTE 작성 내역` : `MPS ${monthText} CV NOTE 작성 내역`;
-    if (options.preview) return { preview: true, subject, to, cc: '', file: cand.file, newMonths: cand.newMonths, count: rows.length, html: buildNewMonthCvHtml(cand, rows, {}) };
+    if (options.preview) return { preview: true, subject, to, cc, file: cand.file, newMonths: cand.newMonths, count: rows.length, html: buildNewMonthCvHtml(cand, rows, {}) };
     if (options.trigger === 'schedule') {
         if (cv.newMonthSentFor === cand.file) return { skipped: true, reason: `${cand.file} 월 CV NOTE 메일은 이미 보냄` };
         // 파일이 들어온 뒤 CV Note를 한 번 이상 수집했을 때만 (그 전이면 다음 날로 미룸)
@@ -3264,11 +3268,11 @@ async function sendNewMonthCvEmail(options = {}) {
         if (rows.length === 0) return { skipped: true, reason: `${monthText} MC S/O가 SAP 생산계획에 아직 없음` };
     }
     if (!to) return { skipped: true, reason: '받는 사람이 비어 있습니다.' };
-    await sendOutlookMail({ subject, to, cc: '', htmlBody: buildNewMonthCvHtml(cand, rows, {}) });
-    const status = `${fmtDateKey()} ${cand.file || '수동'} ${monthText} MC CV NOTE ${rows.length}건 → ${to}`;
+    await sendOutlookMail({ subject, to, cc, htmlBody: buildNewMonthCvHtml(cand, rows, {}) });
+    const status = `${fmtDateKey()} ${cand.file || '수동'} ${monthText} MC CV NOTE ${rows.length}건 → ${to}${cc ? ' (참조 ' + cc + ')' : ''}`;
     if (options.trigger === 'schedule') saveCvMailConfig({ newMonthSentFor: cand.file, newMonthStatus: status });
     logActivity('cv-newmonth-sent', status, { trigger: options.trigger || 'manual' });
-    return { sent: true, to, count: rows.length, subject };
+    return { sent: true, to, cc, count: rows.length, subject };
 }
 
 // 월 지정 수동 발송 (본인에게만)
