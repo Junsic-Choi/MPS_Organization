@@ -5144,6 +5144,10 @@ DST: 22. 지티테크`;
                     } else if (prodName.includes('(🔗추정결합)')) {
                         cleanProdName = prodName.replace('(🔗추정결합)', '').trim();
                         badgeHtml = `<span style="font-size:0.75rem; background:rgba(245, 158, 11, 0.15); color:#f59e0b; border:1px dashed rgba(245, 158, 11, 0.5); padding:2px 6px; border-radius:4px; margin-left:4px; font-weight:600;" title="MPS 계획 품명과 SAP 품명이 달라 알고리즘이 추정한 결합입니다. 표시 품번은 실제 SAP 오더 기준입니다.">🔗 추정결합</span>`;
+                    } else if (/\(🔗월변경 [^)]*\)/.test(prodName)) {
+                        const mm = prodName.match(/\(🔗월변경 ([^)]*)\)/);
+                        cleanProdName = prodName.replace(/\(🔗월변경 [^)]*\)/, '').trim();
+                        badgeHtml = `<span style="font-size:0.75rem; background:rgba(139, 92, 246, 0.15); color:#8b5cf6; border:1px dashed rgba(139, 92, 246, 0.5); padding:2px 6px; border-radius:4px; margin-left:4px; font-weight:600;" title="MPS 계획 월과 SAP 생산월이 달라(계획 등록 후 SAP에서 당겨지거나 밀림) 같은 품번의 SAP 호기를 붙였습니다.">🔗 월변경 ${escapeHtmlText(mm ? mm[1] : '')}</span>`;
                     } else if (prodName.includes('(🔗결합)')) {
                         cleanProdName = prodName.replace('(🔗결합)', '').trim();
                         badgeHtml = `<span style="font-size:0.75rem; background:rgba(59, 130, 246, 0.15); color:var(--accent-color); border:1px solid rgba(59, 130, 246, 0.3); padding:2px 6px; border-radius:4px; margin-left:4px; font-weight:600;">🔗 결합</span>`;
@@ -6243,10 +6247,10 @@ DST: 22. 지티테크`;
                 }
             });
 
-            const getSapCandidates = (row) => {
+            const getSapCandidates = (row, monthOverride) => {
                 const isSeongju = row.Site === '성주' || (row.Site && row.Site.includes('성주')) || row.Site === '1842' || row.Site === 1842;
                 const plantBucket = isSeongju ? sapPrepared['1842'].byMonth : sapPrepared['1840'].byMonth;
-                const monthList = plantBucket[row.Month || ''] || [];
+                const monthList = plantBucket[monthOverride !== undefined ? monthOverride : (row.Month || '')] || [];
                 if (monthList.length === 0) return monthList;
 
                 const rowCodeUpper = (row.Code || row.ModelCode || '').toString().trim().toUpperCase();
@@ -6388,6 +6392,36 @@ DST: 22. 지티테크`;
                 }
             });
 
+            // --- PASS 3: 월이 바뀐 호기 결합 ---
+            // MPS 등록 뒤 SAP에서 생산월이 당겨지거나 밀린 호기(예: 계획 1월 → SAP 12월)는 같은 월끼리 맞추는
+            // 위 단계에서 짝을 못 찾아 계획 줄은 미매칭, SAP 호기는 아무 데도 안 보이게 된다.
+            // 같은 월 결합을 모두 끝낸 뒤, 남은 계획 줄에 앞뒤 2개월 안의 남은 SAP 호기를 품번이 완전히 같을 때만 붙인다 (가까운 달 우선).
+            const monthNumOf = (m) => { const n = parseInt(String(m || '').replace(/[^0-9]/g, ''), 10); return n >= 1 && n <= 12 ? n : null; };
+            const monthLabel = (n) => `${n}월`;
+            const monthShiftPass = (list, prodField) => {
+                list.forEach(item => {
+                    if (item.matchedSap) return;
+                    const row = item.originalRow;
+                    const mpsProductUpper = (row[prodField] || '').trim().toUpperCase();
+                    const base = monthNumOf(row.Month);
+                    if (!mpsProductUpper || !base) return;
+                    for (const delta of [-1, 1, -2, 2]) {
+                        const n = ((base - 1 + delta + 12) % 12) + 1;
+                        const candidates = getSapCandidates(row, monthLabel(n));
+                        const s = candidates.find(c => !c.Used && c._matUpper && c._matUpper === mpsProductUpper);
+                        if (s) {
+                            s.Used = true;
+                            item.matchedSap = s;
+                            item.sapMatchMethod = 'monthShift';
+                            item.sapMonth = s.Month || monthLabel(n);
+                            return;
+                        }
+                    }
+                });
+            };
+            monthShiftPass(expandedRaw, 'Product');
+            monthShiftPass(expandedUnused, 'ProductName');
+
             // 추정결합된 행은 MPS 계획 품번이 아니라 실제 SAP 오더의 품번/기종을 표시 (MPS 원래 값은 MpsProduct/MpsModel에 보관)
             // 예) MPS 1월 P1000B 계획에 SAP 오더(ML0322-000030)가 P1000MA-F0TP-0-E30으로 잡혀 있으면 P1000MA로 보여준다.
             const applySapActualIdentity = (newRow, prodField, modelField, sapMatch, isExact) => {
@@ -6425,8 +6459,9 @@ DST: 22. 지티테크`;
                     newRow.LineCode = sapMatch.Ver || newRow.LineCode || '';
                     
                     const prodStr = newRow.Product || '';
-                    const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix');
-                    const badgeText = isExact ? '(🔗확정결합)' : '(🔗추정결합)';
+                    const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix' || item.sapMatchMethod === 'monthShift');
+                    const badgeText = item.sapMatchMethod === 'monthShift' ? `(🔗월변경 ${row.Month}→${item.sapMonth})` : (isExact ? '(🔗확정결합)' : '(🔗추정결합)');
+                    if (item.sapMatchMethod === 'monthShift') { newRow.SapMonth = item.sapMonth; newRow.MonthShift = `${row.Month} → ${item.sapMonth}`; }
                     if (!prodStr.includes('(🔗확정결합)') && !prodStr.includes('(🔗추정결합)') && !prodStr.includes('(🔗결합)')) {
                         newRow.Product = prodStr + ' ' + badgeText;
                     }
@@ -6469,8 +6504,9 @@ DST: 22. 지티테크`;
                     newRow.LineCode = sapMatch.Ver || newRow.LineCode || '';
                     
                     const prodNameStr = newRow.ProductName || '';
-                    const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix');
-                    const badgeText = isExact ? '(🔗확정결합)' : '(🔗추정결합)';
+                    const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix' || item.sapMatchMethod === 'monthShift');
+                    const badgeText = item.sapMatchMethod === 'monthShift' ? `(🔗월변경 ${row.Month}→${item.sapMonth})` : (isExact ? '(🔗확정결합)' : '(🔗추정결합)');
+                    if (item.sapMatchMethod === 'monthShift') { newRow.SapMonth = item.sapMonth; newRow.MonthShift = `${row.Month} → ${item.sapMonth}`; }
                     if (!prodNameStr.includes('(🔗확정결합)') && !prodNameStr.includes('(🔗추정결합)') && !prodNameStr.includes('(🔗결합)')) {
                         newRow.ProductName = prodNameStr + ' ' + badgeText;
                     }
