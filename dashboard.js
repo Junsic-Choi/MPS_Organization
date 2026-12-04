@@ -5340,6 +5340,11 @@ DST: 22. 지티테크`;
 
                     td.textContent = val;
                     if (h === 'Qty') td.style.fontWeight = 'bold';
+                    // 생산월이 바뀐 호기: 월 칸에 '계획월 → SAP월' 표시 (필터·정렬은 계획 월 기준 그대로)
+                    if (h === 'Month' && row.SapMonth && row.SapMonth !== row.Month) {
+                        td.innerHTML = `${escapeHtmlText(row.Month || '')} <span style="color:#8b5cf6; font-weight:700;">→ ${escapeHtmlText(row.SapMonth)}</span>`;
+                        td.title = `MPS 계획은 ${row.Month}, SAP 생산월은 ${row.SapMonth} (계획 등록 후 SAP에서 생산월이 바뀜)`;
+                    }
 
                     // Model 컬럼에 A급 유니트(PS/PZ) 포함 시 원클릭 바로가기 뱃지 표시 (O(1) 캐시 조회)
                     if (h === 'Model' && !row.isUnmapped) {
@@ -6460,7 +6465,7 @@ DST: 22. 지티테크`;
                     
                     const prodStr = newRow.Product || '';
                     const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix' || item.sapMatchMethod === 'monthShift');
-                    const badgeText = item.sapMatchMethod === 'monthShift' ? `(🔗월변경 ${row.Month}→${item.sapMonth})` : (isExact ? '(🔗확정결합)' : '(🔗추정결합)');
+                    const badgeText = isExact ? '(🔗확정결합)' : '(🔗추정결합)';
                     if (item.sapMatchMethod === 'monthShift') { newRow.SapMonth = item.sapMonth; newRow.MonthShift = `${row.Month} → ${item.sapMonth}`; }
                     if (!prodStr.includes('(🔗확정결합)') && !prodStr.includes('(🔗추정결합)') && !prodStr.includes('(🔗결합)')) {
                         newRow.Product = prodStr + ' ' + badgeText;
@@ -6505,7 +6510,7 @@ DST: 22. 지티테크`;
                     
                     const prodNameStr = newRow.ProductName || '';
                     const isExact = (item.sapMatchMethod === 'exact' || item.sapMatchMethod === 'suffix' || item.sapMatchMethod === 'monthShift');
-                    const badgeText = item.sapMatchMethod === 'monthShift' ? `(🔗월변경 ${row.Month}→${item.sapMonth})` : (isExact ? '(🔗확정결합)' : '(🔗추정결합)');
+                    const badgeText = isExact ? '(🔗확정결합)' : '(🔗추정결합)';
                     if (item.sapMatchMethod === 'monthShift') { newRow.SapMonth = item.sapMonth; newRow.MonthShift = `${row.Month} → ${item.sapMonth}`; }
                     if (!prodNameStr.includes('(🔗확정결합)') && !prodNameStr.includes('(🔗추정결합)') && !prodNameStr.includes('(🔗결합)')) {
                         newRow.ProductName = prodNameStr + ' ' + badgeText;
@@ -8897,7 +8902,7 @@ DST: 22. 지티테크`;
                 : `<span style="color: var(--text-secondary); font-size: 0.88rem;">미포함</span>`;
 
             const fields = [
-                { label: '생산월', val: row.Month || '-' },
+                { label: '생산월', val: (row.SapMonth && row.SapMonth !== row.Month) ? `${row.Month} → ${row.SapMonth} (SAP)` : (row.Month || '-') },
                 { label: '생산처 (Site)', val: row.Site || '-' },
                 { label: '기종분류', val: row.Group || '-' },
                 { label: '기종 (Model)', val: row.Model || '-' },
